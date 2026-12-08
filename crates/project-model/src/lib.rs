@@ -751,6 +751,35 @@ fn subdirs_to_scan(dir: &Path) -> Vec<PathBuf> {
 ///
 /// 每个根各自按 [`load_project`] 的规则导入；合并时模块编号顺延，同一个 jar 只保留一份。
 /// JDK 取第一个在 `java-analyzer.toml` 里配置了 `[jdk]` 的根，都没有配置时取第一个找到的。
+/// JSP 页面合成出的 Java 单元放在模块下的这个目录（`Generated` 源码根）。
+///
+/// 合成文件不在磁盘上：LSP 层用 `vfs.set_disk_contents` 把它们塞进 VFS，路径落在这个目录下，
+/// 于是 `source_root_of` 能找到模块，分析器把它们当普通工作区源码。
+pub fn jsp_source_root(module_root: &Path) -> PathBuf {
+    module_root.join("target").join("java-analyzer").join("jsp")
+}
+
+/// 有 web 目录的模块补一个 `Generated` 源码根，供 JSP 合成单元挂上去。
+///
+/// 目录不一定存在（合成文件在内存里），没有 web 目录的模块不加，免得每次导入都去扫一个
+/// 永远不会有的目录。
+fn add_jsp_source_roots(graph: &mut ProjectGraph) {
+    for module in &mut graph.modules {
+        let web = module.root.join("src").join("main").join("webapp");
+        if !web.is_dir() && !module.root.join("webapp").is_dir() {
+            continue;
+        }
+        let path = jsp_source_root(&module.root);
+        if module.source_roots.iter().any(|root| root.path == path) {
+            continue;
+        }
+        module.source_roots.push(SourceRoot {
+            path,
+            kind: SourceRootKind::Generated,
+        });
+    }
+}
+
 /// 一个根的模块以 Maven 坐标依赖另一个根里的模块时（本地仓库里的 jar，或者解析不到的依赖），
 /// 改成直接依赖那个模块的源码。模块的坐标：Maven 取 pom 里的 groupId:artifactId，
 /// Gradle 取工程的 group 和 name。
@@ -790,6 +819,7 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             .unwrap_or_default(),
     );
     let mut merged = load_and_merge(roots, options);
+    add_jsp_source_roots(&mut merged.graph);
     if roots.len() > 1 {
         let configured_jdk = roots.iter().find_map(|root| {
             let mut ignored = Vec::new();
@@ -1764,6 +1794,65 @@ mod tests {
             .graph
             .all_source_roots()
             .contains(&dir.join("extra/src/main/java")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有 webapp 的模块多一个 `Generated` 源码根，JSP 合成单元靠它挂到模块上；
+    /// 没有 webapp 的模块不受影响。
+    #[test]
+    fn modules_with_a_webapp_get_a_generated_source_root_for_jsp_units() {
+        let dir = std::env::temp_dir().join(format!("ja-jsp-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let pom = |artifact: &str, body: &str| {
+            format!(
+                "<project><groupId>ja.test.web</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version>{body}</project>"
+            )
+        };
+        write(
+            "pom.xml",
+            &pom(
+                "root",
+                "<packaging>pom</packaging><modules><module>web</module><module>plain</module></modules>",
+            ),
+        );
+        write("web/pom.xml", &pom("web", ""));
+        write(
+            "web/src/main/webapp/index.jsp",
+            "<%@ page contentType=\"text/html\" %>\n",
+        );
+        write("plain/pom.xml", &pom("plain", ""));
+        let options = LoadOptions {
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        let loaded = load_projects(std::slice::from_ref(&dir), &options);
+        let module = |name: &str| {
+            loaded
+                .graph
+                .modules
+                .iter()
+                .find(|module| module.name == name)
+                .unwrap_or_else(|| panic!("没有模块 {name}"))
+        };
+        let web = module("web");
+        let generated = jsp_source_root(&web.root);
+        let root = web
+            .source_roots
+            .iter()
+            .find(|root| root.path == generated)
+            .expect("web 模块缺 Generated 源码根");
+        assert_eq!(root.kind, SourceRootKind::Generated);
+        assert!(module("plain")
+            .source_roots
+            .iter()
+            .all(|root| root.path != jsp_source_root(&module("plain").root)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
