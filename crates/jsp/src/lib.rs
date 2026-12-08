@@ -376,6 +376,19 @@ impl PageUnit {
     }
 }
 
+/// 页面合成文件的文件名（只需要页面路径，同一页面总是同一个名字）。
+pub fn synthetic_file_name(page: &Path) -> String {
+    let stem = page.file_stem().map_or_else(
+        || "page".to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    format!(
+        "{}_{:08x}.java",
+        synthetic_name(&stem),
+        fnv1a(&canonical_path(page).to_string_lossy())
+    )
+}
+
 fn synthetic_class_name(page: &Path) -> String {
     let stem = page.file_stem().map_or_else(
         || "page".to_owned(),

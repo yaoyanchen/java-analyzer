@@ -67,10 +67,14 @@ pub struct ProjectLoad {
 pub struct Snapshot {
     pub analysis: Analysis,
     pub config: Arc<Config>,
+    /// 当前工程图：JSP 页面找模块根、合成文件找 `FileKind` 都要用
+    pub project: Arc<ProjectGraph>,
     pub vfs: Arc<RwLock<Vfs>>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
     pub signatures: Arc<RwLock<Signatures>>,
+    /// 打开着的 JSP 页面与它们的合成单元
+    pub jsp: Arc<crate::jsp_pages::JspUnits>,
 }
 
 /// 打开的文件里签名被改过的声明（见 [`ide::SignatureTracker`]）。
@@ -163,6 +167,8 @@ pub struct GlobalState {
     pub(crate) config: Arc<Config>,
     libraries: Arc<LibraryFiles>,
     semantic_tokens: Arc<proto::SemanticTokensCache>,
+    /// 打开着的 JSP 页面 → 合成单元（见 [`crate::jsp_pages`]）
+    jsp: Arc<crate::jsp_pages::JspUnits>,
     /// 打开的文件里签名被改过的声明：按新签名更新用法时用来知道旧签名
     signatures: Arc<RwLock<Signatures>>,
     /// 工作区根目录；可以有多个（多根工作区）
@@ -214,6 +220,7 @@ impl GlobalState {
             libraries: Arc::new(LibraryFiles::new()),
             semantic_tokens: Arc::default(),
             signatures: Arc::default(),
+            jsp: Arc::default(),
             roots,
             project: Arc::new(ProjectGraph::default()),
             class_path: Arc::new(ClassPath::default()),
@@ -241,10 +248,12 @@ impl GlobalState {
         Snapshot {
             analysis: self.host.analysis(),
             config: self.config.clone(),
+            project: self.project.clone(),
             vfs: self.vfs.clone(),
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
             signatures: self.signatures.clone(),
+            jsp: self.jsp.clone(),
         }
     }
 
@@ -684,6 +693,7 @@ impl GlobalState {
                 if first_open && path.extension().is_some_and(|ext| ext == "java") {
                     self.pending_opens.push(file_id);
                 }
+                self.refresh_jsp_page(&path);
                 self.signatures
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -749,6 +759,7 @@ impl GlobalState {
                 vfs.set_overlay(&path, Some(text));
                 drop(vfs);
                 self.open_files.insert(file_id, p.text_document.version);
+                self.refresh_jsp_page(&path);
             }
             notif::DidCloseTextDocument::METHOD => {
                 let Some(p) = params::<notif::DidCloseTextDocument>(notification) else {
@@ -764,6 +775,7 @@ impl GlobalState {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&file_id);
                 self.semantic_tokens.remove(&p.text_document.uri);
+                self.drop_jsp_page(&path);
                 if !self.config.pull_diagnostics {
                     self.notify::<notif::PublishDiagnostics>(lsp_types::PublishDiagnosticsParams {
                         uri: p.text_document.uri,
@@ -1010,6 +1022,55 @@ impl GlobalState {
             .filter(|(_, module)| path.starts_with(&module.root))
             .max_by_key(|(_, module)| module.root.components().count())
             .map(|(i, _)| base_db::ModuleId(i as u32))
+    }
+
+    /// `.jsp` 打开或修改后重新合成 Java 单元：内容只写进 VFS，主循环随后的
+    /// [`Self::process_changes`] 会把它当普通 `.java` 变更提交给分析层。
+    ///
+    /// 没开 `jsp.enable`、不是 JSP、或者找不到所属模块时什么都不做。
+    fn refresh_jsp_page(&mut self, page: &Path) {
+        if !self.config.user.jsp.enable || !crate::jsp_pages::is_jsp_page(page) {
+            return;
+        }
+        let Some(module_root) = self
+            .module_containing(page)
+            .map(|id| self.project.module(id).root.clone())
+        else {
+            return;
+        };
+        let text = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            let Some(file_id) = vfs.file_id(page) else {
+                return;
+            };
+            let Some(text) = vfs.file_contents(file_id).cloned() else {
+                return;
+            };
+            text
+        };
+        let unit = Arc::new(jsp::page_unit(page, &text));
+        let synthetic = crate::jsp_pages::synthetic_path(&module_root, page);
+        self.vfs_mut()
+            .set_disk_contents(&synthetic, Some(unit.source.clone()));
+        self.jsp.insert(page.to_path_buf(), unit);
+    }
+
+    /// 页面关闭：删掉合成单元，合成文件也从 VFS 里撤掉（下一轮变更会把它从数据库里移除）。
+    fn drop_jsp_page(&mut self, page: &Path) {
+        if !crate::jsp_pages::is_jsp_page(page) {
+            return;
+        }
+        if self.jsp.get(page).is_none() {
+            return;
+        }
+        self.jsp.remove(page);
+        if let Some(module_root) = self
+            .module_containing(page)
+            .map(|id| self.project.module(id).root.clone())
+        {
+            let synthetic = crate::jsp_pages::synthetic_path(&module_root, page);
+            self.vfs_mut().set_disk_contents(&synthetic, None);
+        }
     }
 
     fn process_changes(&mut self) {
@@ -1306,6 +1367,18 @@ impl GlobalState {
             resources: Some(self.all_resources()),
         };
         self.host.apply_change(change);
+        // 工程导入前打开的 JSP 页面这时才知道属于哪个模块：补一次合成
+        let open_pages: Vec<PathBuf> = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            self.open_files
+                .keys()
+                .filter_map(|file| vfs.file_path(*file).to_path_buf().into())
+                .filter(|path| crate::jsp_pages::is_jsp_page(path))
+                .collect()
+        };
+        for page in open_pages {
+            self.refresh_jsp_page(&page);
+        }
         self.end_progress(LOAD_TOKEN, None);
         // 导入期间存起来的请求；客户端已经取消了的不再处理
         for request in std::mem::take(&mut self.deferred_requests) {

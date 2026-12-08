@@ -864,6 +864,7 @@ dependencies = [
  "decompiler",
  "dirs",
  "ide",
+ "jsp",
  "libc",
  "lsp-server",
  "lsp-types",

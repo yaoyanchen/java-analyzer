@@ -195,10 +195,28 @@ pub fn signature_help(
 // ---------------------------------------------------------------------------
 
 pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<lsp::Hover>> {
+    // JSP 页面：位置先换算到合成单元，结果里的范围再换回页面
+    if let Some(mapped) =
+        crate::jsp_pages::mapped_position(&snap, &params.text_document_position_params)
+    {
+        let Some(result) = snap.analysis.hover(mapped.synthetic)? else {
+            return Ok(None);
+        };
+        let result = RangeInfo {
+            range: mapped.page_range(result.range),
+            info: result.info,
+        };
+        return Ok(Some(hover_response(&snap, &mapped.page_doc, result)));
+    }
     let (position, doc) = position(&snap, &params.text_document_position_params)?;
-    let Some(RangeInfo { range, info }) = snap.analysis.hover(position)? else {
+    let Some(result) = snap.analysis.hover(position)? else {
         return Ok(None);
     };
+    Ok(Some(hover_response(&snap, &doc, result)))
+}
+
+fn hover_response(snap: &Snapshot, doc: &Doc, result: RangeInfo<ide::HoverResult>) -> lsp::Hover {
+    let RangeInfo { range, info } = result;
     let contents = if snap.config.markdown_hover {
         lsp::HoverContents::Markup(lsp::MarkupContent {
             kind: lsp::MarkupKind::Markdown,
@@ -215,10 +233,31 @@ pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<
             value,
         })
     };
-    Ok(Some(lsp::Hover {
+    lsp::Hover {
         contents,
         range: Some(doc.range(range)),
-    }))
+    }
+}
+
+/// 跳转请求的统一入口：JSP 页面先换算位置，再走同一个查询。
+fn goto_with_jsp(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+    query: impl Fn(FilePosition) -> ide::Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>>,
+) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
+    if let Some(mapped) = crate::jsp_pages::mapped_position(snap, params) {
+        let Some(result) = query(mapped.synthetic)? else {
+            return Ok(None);
+        };
+        let result = RangeInfo {
+            range: mapped.page_range(result.range),
+            info: mapped.remap_targets(result.info),
+        };
+        return goto_response(snap, &mapped.page_doc, Some(result));
+    }
+    let (position, doc) = position(snap, params)?;
+    let result = query(position)?;
+    goto_response(snap, &doc, result)
 }
 
 fn goto_response(
@@ -274,36 +313,36 @@ pub fn goto_definition(
     snap: Snapshot,
     params: lsp::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
-    let (position, doc) = position(&snap, &params.text_document_position_params)?;
-    let result = snap.analysis.goto_definition(position)?;
-    goto_response(&snap, &doc, result)
+    goto_with_jsp(&snap, &params.text_document_position_params, |position| {
+        snap.analysis.goto_definition(position)
+    })
 }
 
 pub fn goto_declaration(
     snap: Snapshot,
     params: lsp::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
-    let (position, doc) = position(&snap, &params.text_document_position_params)?;
-    let result = snap.analysis.goto_declaration(position)?;
-    goto_response(&snap, &doc, result)
+    goto_with_jsp(&snap, &params.text_document_position_params, |position| {
+        snap.analysis.goto_declaration(position)
+    })
 }
 
 pub fn goto_type_definition(
     snap: Snapshot,
     params: lsp::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
-    let (position, doc) = position(&snap, &params.text_document_position_params)?;
-    let result = snap.analysis.goto_type_definition(position)?;
-    goto_response(&snap, &doc, result)
+    goto_with_jsp(&snap, &params.text_document_position_params, |position| {
+        snap.analysis.goto_type_definition(position)
+    })
 }
 
 pub fn goto_implementation(
     snap: Snapshot,
     params: lsp::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
-    let (position, doc) = position(&snap, &params.text_document_position_params)?;
-    let result = snap.analysis.goto_implementation(position)?;
-    goto_response(&snap, &doc, result)
+    goto_with_jsp(&snap, &params.text_document_position_params, |position| {
+        snap.analysis.goto_implementation(position)
+    })
 }
 
 pub fn references(

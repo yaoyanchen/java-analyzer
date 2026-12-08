@@ -747,6 +747,61 @@ fn maven_subproject_beside_the_reactor_root_is_imported() {
     client.shutdown();
 }
 
+/// JSP 页面：scriptlet 里的 Java 能跳到 Java 源码（需要打开 `jsp.enable`）。
+#[test]
+fn jsp_scriptlet_navigates_to_java() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n  <packaging>war</packaging>\n</project>\n";
+    // import 来自 `<%@ page import>`：合成单元的 import 段由它生成
+    let jsp = "<%@ page contentType=\"text/html\" import=\"app.Greeter\" %>\n<html><body>\n<% Greeter greeter = new Greeter(\"x\"); %>\n<%= greeter.greet() %>\n</body></html>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/app/Greeter.java", GREETER),
+        ("src/main/webapp/page.jsp", jsp),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/page.jsp");
+    client.open(&url, jsp);
+
+    // scriptlet 里的 `Greeter greeter`：目标文件从没打开过
+    let params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(jsp, "Greeter greeter", 0, 1),
+    });
+    let mut found = Value::Null;
+    for () in polling() {
+        found = client.request_raw("textDocument/definition", params.clone());
+        if found
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        found[0]["uri"],
+        json!(project.url("src/main/java/app/Greeter.java")),
+        "{found}"
+    );
+    // 同一位置的悬停也要能算出来（合成单元里的行列换回页面）
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(jsp, "greeter.greet", 0, 1),
+        }),
+    );
+    assert!(
+        hover["contents"].is_object() || hover["contents"].is_array(),
+        "{hover}"
+    );
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]

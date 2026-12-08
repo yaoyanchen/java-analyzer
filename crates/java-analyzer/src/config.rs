@@ -24,6 +24,8 @@ pub struct UserConfig {
     pub encoding: Option<String>,
     pub maven: MavenConfig,
     pub gradle: GradleConfig,
+    /// JSP 页面：把 `<% %>` / `<%= %>` 里的 Java 交给分析器（默认关闭，实验性）
+    pub jsp: JspUserConfig,
     pub completion: CompletionUserConfig,
     pub diagnostics: DiagnosticsUserConfig,
     pub code_lens: CodeLensUserConfig,
@@ -36,6 +38,13 @@ pub struct UserConfig {
     /// 格式化的代码风格，键和 `.editorconfig` 里的相同（`indent_size`、`ij_java_brace_style`……），
     /// 值可以是字符串、数字或布尔值。覆盖编辑器传来的缩进设置，工程里的 `.editorconfig` 又覆盖它
     pub format: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JspUserConfig {
+    /// 打开 `.jsp` 时合成一个 Java 单元，让 scriptlet 能补全/跳转/悬停
+    pub enable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
