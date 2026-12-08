@@ -67,6 +67,10 @@ pub fn completion(
     snap: Snapshot,
     params: lsp::CompletionParams,
 ) -> anyhow::Result<Option<lsp::CompletionResponse>> {
+    // JSP 模板文本里的补全：`<jsp:include page="...">` 的路径
+    if let Some(response) = jsp_include_completion(&snap, &params) {
+        return Ok(Some(response));
+    }
     // JSP：位置换到合成单元，结果里的替换范围再换回页面
     let mapped = crate::jsp_pages::mapped_position(&snap, &params.text_document_position);
     let (position, doc, indent) = match &mapped {
@@ -110,18 +114,26 @@ fn completion_items(
             let additional: Vec<lsp::TextEdit> = item
                 .additional_edits
                 .iter()
-                .filter_map(|edit| {
-                    let range = match mapped {
-                        Some(mapped) => mapped.try_page_range(edit.range)?,
-                        None => edit.range,
-                    };
-                    Some(proto::text_edit(
-                        doc,
-                        &ide::TextEdit {
-                            range,
-                            new_text: edit.new_text.clone(),
-                        },
-                    ))
+                .filter_map(|edit| match mapped {
+                    None => Some(proto::text_edit(doc, edit)),
+                    Some(mapped) => match mapped.try_page_range(edit.range) {
+                        Some(range) => Some(proto::text_edit(
+                            doc,
+                            &ide::TextEdit {
+                                range,
+                                new_text: edit.new_text.clone(),
+                            },
+                        )),
+                        // 映射不到页面 = 合成单元的 import 段：自动 import 改写成
+                        // `<%@ page import="..." %>`，写 `import` 到模板行上会把 JSP 改坏
+                        None => import_directive(&edit.new_text).map(|import| lsp::TextEdit {
+                            range: lsp::Range::new(
+                                lsp::Position::new(0, 0),
+                                lsp::Position::new(0, 0),
+                            ),
+                            new_text: format!("<%@ page import=\"{import}\" %>\n"),
+                        }),
+                    },
                 })
                 .collect();
             lsp::CompletionItem {
@@ -163,6 +175,81 @@ fn completion_items(
             }
         })
         .collect()
+}
+
+/// `import java.util.List;` → `java.util.List`；不是一条 import 时返回 `None`。
+fn import_directive(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let import = text.strip_prefix("import ")?.trim_end_matches(';').trim();
+    (!import.is_empty() && !import.contains(char::is_whitespace)).then_some(import)
+}
+
+/// `<jsp:include page="...">` 里的路径补全：只在光标位于 `page` 属性值里时触发。
+fn jsp_include_completion(
+    snap: &Snapshot,
+    params: &lsp::CompletionParams,
+) -> Option<lsp::CompletionResponse> {
+    if !snap.config.user.jsp.enable {
+        return None;
+    }
+    let page = proto::url_to_path(&params.text_document_position.text_document.uri).ok()?;
+    if !crate::jsp_pages::is_jsp_page(&page) {
+        return None;
+    }
+    let text = {
+        let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+        let file = vfs.file_id(&page)?;
+        vfs.file_contents(file)?.clone()
+    };
+    let doc = Doc::new(text.clone(), snap.config.encoding);
+    let offset = usize::from(doc.offset(params.text_document_position.position));
+    let regions = jsp::scan(&text);
+    let value = jsp::include_page_value_at(&text, &regions, offset)?;
+    let typed = &text[value.start..offset];
+    let (dir, prefix) = match typed.rfind('/') {
+        Some(index) => (&typed[..=index], &typed[index + 1..]),
+        None => ("", typed),
+    };
+    let base = if dir.is_empty() {
+        page.parent()?.to_path_buf()
+    } else {
+        jsp::resolve_include(&page, dir)
+    };
+    let entries = std::fs::read_dir(&base).ok()?;
+    let mut items: Vec<lsp::CompletionItem> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let (label, kind) = if is_dir {
+            (format!("{name}/"), lsp::CompletionItemKind::FOLDER)
+        } else if crate::jsp_pages::is_jsp_page(&entry.path()) {
+            (name.clone(), lsp::CompletionItemKind::FILE)
+        } else {
+            continue;
+        };
+        items.push(lsp::CompletionItem {
+            label: label.clone(),
+            kind: Some(kind),
+            sort_text: Some(format!("{}{label}", if is_dir { "0" } else { "1" })),
+            filter_text: Some(label.clone()),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                // 只替换已输入的那一段，目录部分保持用户写法
+                range: doc.range(syntax::TextRange::new(
+                    syntax::TextSize::from((value.start + dir.len()) as u32),
+                    syntax::TextSize::from(offset as u32),
+                )),
+                new_text: label,
+            })),
+            ..Default::default()
+        });
+    }
+    (!items.is_empty()).then_some(lsp::CompletionResponse::List(lsp::CompletionList {
+        is_incomplete: false,
+        items,
+    }))
 }
 
 pub fn completion_resolve(

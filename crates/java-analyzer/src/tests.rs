@@ -930,6 +930,103 @@ fn references_from_java_point_at_the_jsp_page() {
     client.shutdown();
 }
 
+/// JSP 模板文本里的补全：`<jsp:include page="...">` 的路径。
+#[test]
+fn jsp_include_path_completion() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let page = "<jsp:include page=\"../include/nav\"/>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/webapp/WEB-INF/include/navigation.jsp",
+            "<div>nav</div>\n",
+        ),
+        (
+            "src/main/webapp/WEB-INF/include/navBar.jsp",
+            "<div>bar</div>\n",
+        ),
+        ("src/main/webapp/WEB-INF/jsp/page.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/WEB-INF/jsp/page.jsp");
+    client.open(&url, page);
+    let response = client.request_raw(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "nav\"/>", 0, 3),
+        }),
+    );
+    let items = response["items"].as_array().expect("没有补全结果");
+    let labels: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"navigation.jsp"), "{labels:?}");
+    assert!(labels.contains(&"navBar.jsp"), "{labels:?}");
+    // 只替换已输入的那一段（`nav`），目录部分保持用户的写法
+    let edit = &items[0]["textEdit"]["range"];
+    let typed = position_of(page, "nav\"/>", 0, 0);
+    assert_eq!(edit["start"], typed, "{edit}");
+    assert_eq!(edit["end"], position_of(page, "nav\"/>", 0, 3), "{edit}");
+    client.shutdown();
+}
+
+/// 自动 import：附加编辑不能在 JSP 里写 `import`，要改成 `<%@ page import %>`。
+#[test]
+fn jsp_auto_import_becomes_a_page_directive() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let page = "<% ArrayL %>\n";
+    let project = TempProject::new(&[("pom.xml", pom), ("src/main/webapp/page.jsp", page)]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/page.jsp");
+    client.open(&url, page);
+    let mut found = Value::Null;
+    for () in polling() {
+        let response = client.request_raw(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(page, "ArrayL ", 0, 6),
+            }),
+        );
+        if let Some(items) = response["items"].as_array() {
+            if let Some(item) = items
+                .iter()
+                .find(|item| item["label"] == "ArrayList")
+                .filter(|item| !item["additionalTextEdits"].is_null())
+            {
+                found = item.clone();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!found.is_null(), "没有带自动 import 的 ArrayList 候选");
+    let edits = found["additionalTextEdits"].as_array().expect("附加编辑");
+    let text: String = edits
+        .iter()
+        .filter_map(|edit| edit["newText"].as_str())
+        .collect();
+    assert!(
+        text.contains("<%@ page import=\"java.util.ArrayList\" %>"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("import java.util.ArrayList;"),
+        "写成了 Java 的 import: {text}"
+    );
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]

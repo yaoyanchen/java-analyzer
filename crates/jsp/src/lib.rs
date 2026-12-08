@@ -739,13 +739,110 @@ pub fn webapp_root(page: &Path) -> Option<PathBuf> {
 }
 
 /// include 目标 → 文件路径。以 `/` 开头的是**上下文相对**路径（相对 webapp 根），其余相对当前页面。
+///
+/// 结果按字面化简（`jsp/../include` → `include`）：`read_dir` 之类的调用不保证能吃下带 `..`
+/// 的路径，而 JSP 里的相对路径经常带 `../`。
 pub fn resolve_include(page: &Path, target: &str) -> PathBuf {
-    if let Some(rest) = target.strip_prefix('/') {
-        if let Some(root) = webapp_root(page) {
-            return root.join(rest);
+    let joined = if let Some(rest) = target.strip_prefix('/') {
+        match webapp_root(page) {
+            Some(root) => root.join(rest),
+            None => page.parent().unwrap_or(Path::new(".")).join(target),
+        }
+    } else {
+        page.parent().unwrap_or(Path::new(".")).join(target)
+    };
+    normalize(&joined)
+}
+
+/// 按字面化简路径里的 `.` 和 `..`（不访问文件系统）。
+pub fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
-    page.parent().unwrap_or(Path::new(".")).join(target)
+    out
+}
+
+/// 光标落在 `<jsp:include page="...">` 的 `page` 属性值里时，返回这个值的字节范围。
+///
+/// 只看模板文本（Java 区域里的字符串不参与），这样补全只在这种上下文里触发。
+pub fn include_page_value_at(
+    text: &str,
+    regions: &[Region],
+    offset: usize,
+) -> Option<Range<usize>> {
+    for span in template_spans(text, regions) {
+        if !(span.start..=span.end).contains(&offset) {
+            continue;
+        }
+        let mut search_end = offset;
+        while let Some(pos) = text[span.start..search_end].rfind("<jsp:include") {
+            let tag_start = span.start + pos;
+            let tag_end = tag_start + text[tag_start..].find('>')?;
+            if tag_end >= offset {
+                if let Some((start, end)) = attribute_value(&text[tag_start..tag_end], "page") {
+                    let value = tag_start + start..tag_start + end;
+                    if value.start <= offset && offset <= value.end {
+                        return Some(value);
+                    }
+                }
+            }
+            search_end = tag_start;
+        }
+    }
+    None
+}
+
+/// 标签里 `name="value"` 的 value 在 `tag` 内的字节范围。
+fn attribute_value(tag: &str, name: &str) -> Option<(usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let name_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        if name_start == i {
+            i += 1;
+            continue;
+        }
+        let found = &tag[name_start..i];
+        while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
+            i += 1;
+        }
+        let quote = match bytes.get(i) {
+            Some(quote) if *quote == b'"' || *quote == b'\'' => *quote,
+            _ => continue,
+        };
+        i += 1;
+        let value_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if found == name {
+            return Some((value_start, i));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// `<jsp:include page="...">`（运行时 include）：只用来检查路径，不参与静态闭包。
