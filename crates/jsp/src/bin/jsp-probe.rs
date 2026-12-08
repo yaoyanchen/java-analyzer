@@ -22,11 +22,13 @@ use jsp::{
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut dir_mode = false;
+    let mut urls_mode = false;
     let mut dump: Option<PathBuf> = None;
     let mut target: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dir" => dir_mode = true,
+            "--urls" => urls_mode = true,
             "--dump" => dump = args.next().map(PathBuf::from),
             other => target = Some(PathBuf::from(other)),
         }
@@ -35,6 +37,15 @@ fn main() -> ExitCode {
         eprintln!("用法: jsp-probe [--dir] [--dump <目录>] <jsp 文件或目录>");
         return ExitCode::from(2);
     };
+    if urls_mode {
+        return match count_urls(&target) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if dir_mode || target.is_dir() {
         return match probe_dir(&target) {
             Ok(code) => code,
@@ -332,6 +343,44 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
             ExitCode::FAILURE
         },
     )
+}
+
+/// `--urls <webapp 目录>`：模板里的 URL 字面量有多少能落到真实文件。
+fn count_urls(root: &Path) -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    collect(root, &mut files);
+    files.sort();
+    let mut total = 0usize;
+    let mut resolved = 0usize;
+    let mut missing: Vec<String> = Vec::new();
+    for file in &files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let regions = jsp::scan(&text);
+        for literal in jsp::url_literals(&text, &regions) {
+            let Some(path) = text.get(literal.path.clone()) else {
+                continue;
+            };
+            // 用与 LSP 相同的解析：以 `/` 开头相对 webapp 根
+            let target = jsp::resolve_include(file, path);
+            total += 1;
+            if target.is_file() {
+                resolved += 1;
+            } else if missing.len() < 10 {
+                missing.push(format!("{}: {path}", file.display()));
+            }
+        }
+    }
+    println!(
+        "JSP {} 个 · URL 字面量 {total} 处 · 能找到文件 {resolved} 处 · 缺失 {}",
+        files.len(),
+        total - resolved
+    );
+    for entry in &missing {
+        println!("  缺失 {entry}");
+    }
+    Ok(())
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {

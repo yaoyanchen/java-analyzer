@@ -1087,6 +1087,78 @@ fn jsp_include_paths_navigate() {
     client.shutdown();
 }
 
+/// JSP 里的静态资源：`${ctx}/js/...` 能跳、能补全、出现在 documentLink 里。
+#[test]
+fn jsp_static_resources_navigate_and_complete() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let page = "<script src=\"${pageContext.request.contextPath}/js/forms/CorpPerson.js?v=1.8\"></script>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        // 真实 webapp 一定有 WEB-INF：以 `/` 开头的路径靠它定位 webapp 根
+        ("src/main/webapp/WEB-INF/web.xml", "<web-app/>\n"),
+        ("src/main/webapp/js/forms/CorpPerson.js", "// js\n"),
+        ("src/main/webapp/js/forms/Other.js", "// other\n"),
+        ("src/main/webapp/page.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/page.jsp");
+    client.open(&url, page);
+
+    // 跳转
+    let response = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "CorpPerson", 0, 2),
+        }),
+    );
+    assert_eq!(
+        response[0]["uri"],
+        json!(project.url("src/main/webapp/js/forms/CorpPerson.js")),
+        "{response}"
+    );
+
+    // 补全：路径里的 `Corp` 前缀
+    let response = client.request_raw(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "CorpPerson", 0, 4),
+        }),
+    );
+    let labels: Vec<&str> = response["items"]
+        .as_array()
+        .expect("没有补全结果")
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"CorpPerson.js"), "{labels:?}");
+    assert!(!labels.contains(&"Other.js"), "前缀过滤没生效: {labels:?}");
+
+    // documentLink
+    let links = client.request_raw(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .expect("没有 documentLink")
+        .iter()
+        .filter_map(|link| link["target"].as_str())
+        .collect();
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.ends_with("CorpPerson.js")),
+        "{targets:?}"
+    );
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]

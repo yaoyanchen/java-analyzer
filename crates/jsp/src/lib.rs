@@ -772,6 +772,82 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// 模板文本里的一个 URL 字面量（`src="/js/a.js?v=1"`、`${ctx}/x.css`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlLiteral {
+    /// 引号里的整个值
+    pub value: Range<usize>,
+    /// 值里真正是本工程路径的那一段：去掉 `${...}` 前缀和 `?query` / `#frag`
+    pub path: Range<usize>,
+}
+
+/// 模板文本里的所有 URL 字面量（引号里、以 `/` 开头的路径）。
+pub fn url_literals(text: &str, regions: &[Region]) -> Vec<UrlLiteral> {
+    let mut out = Vec::new();
+    for span in template_spans(text, regions) {
+        let chunk = &text[span.clone()];
+        let bytes = chunk.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let quote = bytes[i];
+            if quote != b'"' && quote != b'\'' {
+                i += 1;
+                continue;
+            }
+            let value_start = span.start + i + 1;
+            let Some(close) = text[value_start..span.end].find(quote as char) else {
+                break;
+            };
+            let value_end = value_start + close;
+            if let Some(path) = url_path_in(text, value_start..value_end, regions) {
+                out.push(UrlLiteral {
+                    value: value_start..value_end,
+                    path,
+                });
+            }
+            i += close + 2;
+        }
+    }
+    out
+}
+
+/// 光标在某个 URL 字面量里时返回它。
+pub fn url_literal_at(text: &str, regions: &[Region], offset: usize) -> Option<UrlLiteral> {
+    url_literals(text, regions)
+        .into_iter()
+        .find(|literal| literal.path.start <= offset && offset <= literal.path.end)
+}
+
+/// 引号里的值 → 本工程路径：按 EL 把值切成字面段，取第一个以 `/` 开头的段，
+/// 并截掉 `?query` / `#frag`。
+fn url_path_in(text: &str, value: Range<usize>, regions: &[Region]) -> Option<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut pos = value.start;
+    for region in regions.iter().filter(|region| {
+        region.kind == RegionKind::El
+            && value.start <= region.range.start
+            && region.range.end <= value.end
+    }) {
+        if region.range.start > pos {
+            parts.push(pos..region.range.start);
+        }
+        pos = pos.max(region.range.end);
+    }
+    if pos < value.end {
+        parts.push(pos..value.end);
+    }
+    for part in parts {
+        let end = text[part.clone()]
+            .find(['?', '#'])
+            .map_or(part.end, |index| part.start + index);
+        let path = part.start..end;
+        if text[path.clone()].starts_with('/') && path.len() > 1 {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// include 的两种写法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncludeKind {
@@ -961,10 +1037,16 @@ pub fn runtime_includes(text: &str, regions: &[Region]) -> Vec<String> {
 }
 
 /// 模板文本（Java 区域之外的区间）。
+///
+/// EL 区域算模板文本：`src="${ctx}/js/a.js"` 的引号必须能跨过 `${...}` 找到闭合引号，
+/// `<jsp:include page="${ctx}/a.jsp">` 的属性值也一样。EL 只用于把 URL 切成字面段。
 fn template_spans(text: &str, regions: &[Region]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut pos = 0;
-    for region in regions {
+    for region in regions
+        .iter()
+        .filter(|region| region.kind != RegionKind::El)
+    {
         if region.range.start > pos {
             out.push(pos..region.range.start);
         }

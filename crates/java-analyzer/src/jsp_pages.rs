@@ -100,6 +100,35 @@ pub fn include_target_file(page: &Path, text: &str, offset: usize) -> Option<Pat
     path.is_file().then_some(path)
 }
 
+/// 页面里的静态资源 URL（`src="/js/a.js?v=1"`、`${ctx}/x.css`）→ 存在的文件。
+pub fn resource_links(page: &Path, text: &str, doc: &Doc) -> Vec<(lsp::Range, PathBuf)> {
+    let regions = jsp::scan(text);
+    jsp::url_literals(text, &regions)
+        .into_iter()
+        .filter_map(|literal| {
+            let path = text.get(literal.path.clone())?;
+            let target = jsp::resolve_include(page, path);
+            if !target.is_file() {
+                return None;
+            }
+            let range = syntax::TextRange::new(
+                TextSize::from(literal.path.start as u32),
+                TextSize::from(literal.path.end as u32),
+            );
+            Some((doc.range(range), target))
+        })
+        .collect()
+}
+
+/// 光标在静态资源 URL 上时，目标文件（存在才算）。
+pub fn resource_target_file(page: &Path, text: &str, offset: usize) -> Option<PathBuf> {
+    let regions = jsp::scan(text);
+    let literal = jsp::url_literal_at(text, &regions, offset)?;
+    let path = text.get(literal.path.clone())?;
+    let target = jsp::resolve_include(page, path);
+    target.is_file().then_some(target)
+}
+
 /// 页面里所有能找到目标的 include（`documentLink` 用）。
 pub fn include_links(page: &Path, text: &str, doc: &Doc) -> Vec<(lsp::Range, PathBuf)> {
     let regions = jsp::scan(text);
