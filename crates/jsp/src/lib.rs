@@ -281,53 +281,280 @@ pub fn synthetic_name(stem: &str) -> String {
     out
 }
 
-/// 一段 Java 代码合成出的源文件，以及换算回原文件需要的常量偏移。
+/// 合成源里的一段：来自哪个文件、从哪一行开始、首行要不要加列偏移。
+///
+/// 一段代码在合成源里**原样**复制，且首行之后的每一行都从列 0 开始，
+/// 所以只有首行需要 `first_line_col_delta`（`原列 = 合成列 + delta`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unit {
+pub struct Block {
+    /// 这段代码在哪个文件里（声明可能来自被包含的文件）
+    pub file: PathBuf,
+    /// 在合成源里的第一行（0 基）
+    pub synth_first_line: u32,
+    /// 占几行；空块为 0
+    pub lines: u32,
+    /// 在原文件里的第一行（0 基）
+    pub orig_first_line: u32,
+    /// 首行的列偏移：`原列 = 合成列 + delta`
+    pub first_line_col_delta: i32,
+}
+
+/// 一个页面合成出的 Java 源，以及换算回原文件需要的映射表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageUnit {
+    /// 合成源：import、声明、方法体（空白对齐骨架）、表达式语句
     pub source: String,
-    /// 合成源的前导行数：`原行 = 合成行 - line_offset`
-    pub line_offset: u32,
-    /// 区域首行在原文件里的起始列（首行之后的列不变）
-    pub first_line_col: u32,
-    /// 区域首行在原文件里的 0 基行号
-    pub first_line: u32,
+    /// 按合成行升序；前导行（import / 类声明 / 隐式对象）不在任何块里
+    pub blocks: Vec<Block>,
+    /// 页面自己的区域（模板文本以外的那些）
+    pub regions: Vec<Region>,
+    /// (区域下标, 块下标)：页面位置 → 合成位置靠它判断落在哪个块里
+    pub region_blocks: Vec<(usize, usize)>,
+    /// 闭包里可以看见的 `<%@ page import>`
+    pub imports: Vec<String>,
+    /// 没找到的静态 include 目标
+    pub missing_includes: Vec<String>,
+    /// 参与闭包的文件（第一个是页面自己）
+    pub files: Vec<PathBuf>,
+    /// 页面自己的文本（`to_synthetic` 需要它把行列换成字节偏移）
+    page_text: Option<String>,
 }
 
-/// `<%! %>` 声明合成为一个类：声明原样放在类体里，行偏移等于前导行数。
-pub fn declaration_unit(name: &str, text: &str, region: &Region) -> Option<Unit> {
-    let start = line_col(text, region.inner.start);
-    let mut source = String::new();
-    source.push_str(&format!("class __JspDecls_{name} {{\n"));
-    let line_offset = 1;
-    source.push_str(&text[region.inner.clone()]);
-    source.push_str("\n}\n");
-    Some(Unit {
-        source,
-        line_offset,
-        first_line_col: start.1,
-        first_line: start.0,
-    })
-}
-
-/// `<%= %>` 表达式合成为一个方法体里的表达式语句。
-pub fn expression_unit(name: &str, text: &str, region: &Region) -> Unit {
-    let start = line_col(text, region.inner.start);
-    let mut source = String::new();
-    source.push_str("class __JspExpr_");
-    source.push_str(name);
-    source.push_str(" {\n    void __print() {\n        __out.print(");
-    // 表达式从合成源的第 3 行开始（0 基），首行的列由 `first_line_col` 记录
-    let prefix = source.clone();
-    let line_offset = prefix.matches('\n').count() as u32;
-    let mut body = source;
-    body.push_str(&text[region.inner.clone()]);
-    body.push_str(");\n    }\n}\n");
-    Unit {
-        source: body,
-        line_offset,
-        first_line_col: start.1,
-        first_line: start.0,
+impl PageUnit {
+    /// 合成源的位置 → (块下标, 原文件, 原行, 原列)。
+    ///
+    /// 落在前导行（import、类声明、隐式对象）上的位置没有对应的原文。
+    pub fn to_original(&self, line: u32, col: u32) -> Option<(usize, &Path, u32, u32)> {
+        let index = self.blocks.iter().position(|block| {
+            block.lines > 0
+                && (block.synth_first_line..block.synth_first_line + block.lines).contains(&line)
+        })?;
+        let block = &self.blocks[index];
+        let orig_line = block.orig_first_line + (line - block.synth_first_line);
+        let orig_col = if line == block.synth_first_line {
+            (i64::from(col) + i64::from(block.first_line_col_delta)).max(0) as u32
+        } else {
+            col
+        };
+        Some((index, &block.file, orig_line, orig_col))
     }
+
+    /// 页面位置 → 合成源位置：先由 `regions` 判断它落在哪个区域里，再用对应的块换算。
+    ///
+    /// 模板文本（不在任何区域里）没有合成位置，返回 `None`。
+    pub fn to_synthetic(&self, line: u32, col: u32) -> Option<(u32, u32)> {
+        let offset = offset_of(self.page_text.as_deref()?, line, col)?;
+        let region_index = self
+            .regions
+            .iter()
+            .position(|region| region.inner.contains(&offset))?;
+        let block_index = self
+            .region_blocks
+            .iter()
+            .find(|(region, _)| *region == region_index)
+            .map(|(_, block)| *block)?;
+        self.to_synthetic_in_block(block_index, line, col)
+    }
+
+    /// 已知块下标时的换算（调用方自己判断位置属于哪个块）。
+    pub fn to_synthetic_in_block(&self, block: usize, line: u32, col: u32) -> Option<(u32, u32)> {
+        let block = self.blocks.get(block)?;
+        if block.lines == 0 {
+            return None;
+        }
+        let delta = i64::from(line) - i64::from(block.orig_first_line);
+        if delta < 0 || delta >= i64::from(block.lines) {
+            return None;
+        }
+        let synth_line = block.synth_first_line + delta as u32;
+        let synth_col = if delta == 0 {
+            (i64::from(col) - i64::from(block.first_line_col_delta)).max(0) as u32
+        } else {
+            col
+        };
+        Some((synth_line, synth_col))
+    }
+}
+
+fn synthetic_class_name(page: &Path) -> String {
+    let stem = page.file_stem().map_or_else(
+        || "page".to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    format!(
+        "__JspPage_{}_{:08x}",
+        synthetic_name(&stem),
+        fnv1a(&page.to_string_lossy())
+    )
+}
+
+fn fnv1a(text: &str) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// 把页面（含静态 include 闭包）合成一个类。
+///
+/// 结构：
+///
+/// ```text
+/// import ...
+/// class __JspPage_xxx {
+///     <闭包里每个 <%! %> 声明>            ← 块，可能来自被包含的文件
+///     void __jspService() {
+///         HttpServletRequest request = null;
+///         ...
+///         <空白对齐骨架>                  ← 块，页面自己的 scriptlet，行列与 .jsp 一致
+///         __out.print(<每个 <%= %> 表达式>);  ← 块，首行带列偏移
+///     }
+/// }
+/// ```
+///
+/// 表达式放在方法体末尾（而不是原位置）：它是表达式、不是语句，只有放进 `print(...)`
+/// 里才能参与类型推断；`<%! %>` 放在类体里是因为它是成员。
+pub fn page_unit(page: &Path, text: &str) -> PageUnit {
+    let closure = include_closure(page, text);
+    let regions = scan(text);
+    let skeleton = body_skeleton(text, &regions);
+    let canonical_page = canonical_path(page);
+
+    let mut source = String::new();
+    let mut line = 0u32;
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut region_blocks: Vec<(usize, usize)> = Vec::new();
+
+    for import in &closure.imports {
+        push_line(&mut source, &mut line, &format!("import {import};"));
+    }
+    push_line(
+        &mut source,
+        &mut line,
+        &format!("class {} {{", synthetic_class_name(page)),
+    );
+
+    // 声明：每个区域一段，原样放进类体（可能来自被包含的文件）
+    for file in &closure.files {
+        let file_regions = scan(&file.text);
+        for region in file_regions
+            .iter()
+            .filter(|region| region.kind == RegionKind::Declaration)
+        {
+            let inner = &file.text[region.inner.clone()];
+            let (orig_line, orig_col) = line_col(&file.text, region.inner.start);
+            let synth_col = 4;
+            let synth_first_line = line;
+            let block_index = blocks.len();
+            blocks.push(Block {
+                file: file.path.clone(),
+                synth_first_line,
+                lines: count_lines(inner),
+                orig_first_line: orig_line,
+                first_line_col_delta: orig_col as i32 - synth_col,
+            });
+            if file.path == canonical_page {
+                if let Some(index) = regions
+                    .iter()
+                    .position(|page_region| page_region.inner == region.inner)
+                {
+                    region_blocks.push((index, block_index));
+                }
+            }
+            source.push_str("    ");
+            push(&mut source, &mut line, inner);
+            push(&mut source, &mut line, "\n");
+        }
+    }
+
+    push_line(&mut source, &mut line, "    void __jspService() {");
+    for (name, ty) in IMPLICIT_OBJECTS {
+        push_line(
+            &mut source,
+            &mut line,
+            &format!("        {ty} {name} = null;"),
+        );
+    }
+
+    // 方法体：空白对齐骨架，行列与页面一致
+    if !skeleton.is_empty() {
+        let block_index = blocks.len();
+        blocks.push(Block {
+            file: canonical_page.clone(),
+            synth_first_line: line,
+            lines: count_lines(&skeleton),
+            orig_first_line: 0,
+            first_line_col_delta: 0,
+        });
+        for (index, region) in regions.iter().enumerate() {
+            if region.kind == RegionKind::Scriptlet {
+                region_blocks.push((index, block_index));
+            }
+        }
+        push(&mut source, &mut line, &skeleton);
+        if !skeleton.ends_with('\n') {
+            push(&mut source, &mut line, "\n");
+        }
+    }
+
+    // 表达式：统一放到方法体末尾
+    for (index, region) in regions.iter().enumerate() {
+        if region.kind != RegionKind::Expression {
+            continue;
+        }
+        let inner = &text[region.inner.clone()];
+        let (orig_line, orig_col) = line_col(text, region.inner.start);
+        let prefix = "        __out.print(";
+        source.push_str(prefix);
+        let synth_col: u32 = prefix.chars().map(|c| c.len_utf16() as u32).sum();
+        let block_index = blocks.len();
+        blocks.push(Block {
+            file: canonical_page.clone(),
+            synth_first_line: line,
+            lines: count_lines(inner),
+            orig_first_line: orig_line,
+            first_line_col_delta: orig_col as i32 - synth_col as i32,
+        });
+        region_blocks.push((index, block_index));
+        push(&mut source, &mut line, inner);
+        push(&mut source, &mut line, ");\n");
+    }
+
+    push_line(&mut source, &mut line, "    }");
+    push_line(&mut source, &mut line, "}");
+
+    PageUnit {
+        source,
+        blocks,
+        regions,
+        region_blocks,
+        imports: closure.imports,
+        missing_includes: closure.missing,
+        files: closure.files.iter().map(|file| file.path.clone()).collect(),
+        page_text: Some(text.to_owned()),
+    }
+}
+
+/// `text` 占几行（不含结尾换行造成的空行）：`"a\nb"` → 2，`""` → 0。
+fn count_lines(text: &str) -> u32 {
+    if text.is_empty() {
+        0
+    } else {
+        text.matches('\n').count() as u32 + u32::from(!text.ends_with('\n'))
+    }
+}
+
+fn push(source: &mut String, line: &mut u32, text: &str) {
+    source.push_str(text);
+    *line += text.matches('\n').count() as u32;
+}
+
+fn push_line(source: &mut String, line: &mut u32, text: &str) {
+    push(source, line, text);
+    source.push('\n');
+    *line += 1;
 }
 
 /// 0 基的 (行, UTF-16 列)。
@@ -545,11 +772,20 @@ fn template_spans(text: &str, regions: &[Region]) -> Vec<Range<usize>> {
     out
 }
 
+/// 静态 include 闭包里的一个文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludeFile {
+    /// 规范化后的路径
+    pub path: PathBuf,
+    /// 文件内容（页面自己用的是编辑器里的文本）
+    pub text: String,
+}
+
 /// 一个页面连同它的静态 include 闭包：可以看见的 import 和声明。
 #[derive(Debug, Default, Clone)]
 pub struct IncludeClosure {
-    /// 参与闭包的文件（第一个是页面自己），已规范化
-    pub files: Vec<PathBuf>,
+    /// 参与闭包的文件（第一个是页面自己），按展开顺序
+    pub files: Vec<IncludeFile>,
     /// 闭包里所有 `<%@ page import>`（去重，页面自己的在前）
     pub imports: Vec<String>,
     /// 闭包里 `<%! %>` 的个数
@@ -565,7 +801,7 @@ pub fn include_closure(path: &Path, text: &str) -> IncludeClosure {
     let mut visited: HashSet<PathBuf> = HashSet::new();
     visit(
         path.to_path_buf(),
-        text,
+        text.to_owned(),
         0,
         MAX_INCLUDE_DEPTH,
         &mut visited,
@@ -576,7 +812,7 @@ pub fn include_closure(path: &Path, text: &str) -> IncludeClosure {
 
 fn visit(
     path: PathBuf,
-    text: &str,
+    text: String,
     depth: usize,
     max_depth: usize,
     visited: &mut HashSet<PathBuf>,
@@ -586,9 +822,8 @@ fn visit(
     if !visited.insert(canonical.clone()) {
         return;
     }
-    closure.files.push(canonical);
-    let regions = scan(text);
-    for import in page_imports(text, &regions) {
+    let regions = scan(&text);
+    for import in page_imports(&text, &regions) {
         if !closure.imports.contains(&import) {
             closure.imports.push(import);
         }
@@ -597,13 +832,18 @@ fn visit(
         .iter()
         .filter(|region| region.kind == RegionKind::Declaration)
         .count();
+    closure.files.push(IncludeFile {
+        path: canonical,
+        text,
+    });
     if depth >= max_depth {
         return;
     }
+    let text = &closure.files.last().expect("pushed above").text;
     for target in static_includes(text, &regions) {
         let target = resolve_include(&path, &target);
         match std::fs::read_to_string(&target) {
-            Ok(included) => visit(target, &included, depth + 1, max_depth, visited, closure),
+            Ok(included) => visit(target, included, depth + 1, max_depth, visited, closure),
             Err(_) => closure.missing.push(target.display().to_string()),
         }
     }
@@ -623,37 +863,6 @@ pub const IMPLICIT_OBJECTS: &[(&str, &str)] = &[
     ("out", "javax.servlet.jsp.JspWriter"),
     ("exception", "java.lang.Throwable"),
 ];
-
-/// 把页面合成一个方法体，供语法检查（也示意了真实集成时前导行的形状）。
-///
-/// 前导行的行数记在返回值里：`原行 = 合成行 - line_offset`。
-pub fn body_unit(name: &str, imports: &[String], skeleton: &str) -> Unit {
-    let mut source = String::new();
-    for import in imports {
-        source.push_str("import ");
-        source.push_str(import);
-        source.push_str(";\n");
-    }
-    source.push_str("class __JspPage_");
-    source.push_str(name);
-    source.push_str(" {\n    void __jspService() {\n");
-    for (name, ty) in IMPLICIT_OBJECTS {
-        source.push_str("        ");
-        source.push_str(ty);
-        source.push(' ');
-        source.push_str(name);
-        source.push_str(" = null;\n");
-    }
-    let line_offset = source.matches('\n').count() as u32;
-    source.push_str(skeleton);
-    source.push_str("\n    }\n}\n");
-    Unit {
-        source,
-        line_offset,
-        first_line_col: 0,
-        first_line: 0,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -809,12 +1018,15 @@ mod tests {
     }
 
     #[test]
-    fn body_unit_parses_cleanly() {
-        let text = "<%@ page import=\"a.B\" %>\n<% if (true) { %>\n<%= 1 + 1 %>\n<% } %>\n";
-        let regions = scan(text);
-        let imports = page_imports(text, &regions);
-        let skeleton = body_skeleton(text, &regions);
-        let unit = body_unit("p", &imports, &skeleton);
+    fn page_unit_parses_and_round_trips_positions() {
+        let dir = std::env::temp_dir().join(format!("ja-jsp-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("WEB-INF/jsp")).unwrap();
+        let page = dir.join("WEB-INF/jsp/page.jsp");
+        let text = "<%@ page import=\"a.B\" %>\n<% if (true) { %>\n<%= 1 + 1 %>\n<% } %>\n<script src=\"<%= Helper.src() %>\"></script>\n";
+        std::fs::write(&page, text).unwrap();
+        let unit = page_unit(&page, text);
+        assert_eq!(unit.imports, ["a.B"]);
         let parse = syntax::ast::CompilationUnit::parse(&unit.source);
         assert!(
             parse.errors().is_empty(),
@@ -822,5 +1034,59 @@ mod tests {
             parse.errors(),
             unit.source
         );
+
+        // 每个 scriptlet / 表达式都能双向换算，并且合成源里原样复制了它的文本
+        for region in scan(text)
+            .iter()
+            .filter(|region| matches!(region.kind, RegionKind::Scriptlet | RegionKind::Expression))
+        {
+            let inner = &text[region.inner.clone()];
+            let (orig_line, orig_col) = line_col(text, region.inner.start);
+            let (synth_line, synth_col) = unit
+                .to_synthetic(orig_line, orig_col)
+                .unwrap_or_else(|| panic!("无法换算 {orig_line}:{orig_col}"));
+            let (_, file, back_line, back_col) = unit.to_original(synth_line, synth_col).unwrap();
+            assert_eq!(file, canonical_path(&page));
+            assert_eq!((back_line, back_col), (orig_line, orig_col));
+            let offset = offset_of(&unit.source, synth_line, synth_col).unwrap();
+            assert!(
+                unit.source[offset..].starts_with(inner),
+                "在 {synth_line}:{synth_col} 读不到 {inner:?}\n{}",
+                unit.source
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_unit_includes_declarations_from_included_files() {
+        let dir = std::env::temp_dir().join(format!("ja-jsp-decls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("WEB-INF/jsp")).unwrap();
+        std::fs::write(
+            dir.join("WEB-INF/jsp/head.jsp"),
+            "<%@ page import=\"a.B\" %>\n<%! int count = 1; %>\n",
+        )
+        .unwrap();
+        let page = dir.join("WEB-INF/jsp/page.jsp");
+        let text = "<%@ include file=\"head.jsp\" %>\n<% count++; %>\n";
+        std::fs::write(&page, text).unwrap();
+        let unit = page_unit(&page, text);
+        assert_eq!(unit.imports, ["a.B"]);
+        let decl = unit
+            .blocks
+            .iter()
+            .find(|block| block.file.ends_with("head.jsp"))
+            .expect("声明块");
+        assert_eq!(decl.orig_first_line, 1);
+        assert_eq!(decl.lines, 1);
+        let parse = syntax::ast::CompilationUnit::parse(&unit.source);
+        assert!(
+            parse.errors().is_empty(),
+            "{:?}\n{}",
+            parse.errors(),
+            unit.source
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

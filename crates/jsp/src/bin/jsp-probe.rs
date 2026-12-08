@@ -15,9 +15,8 @@ use std::{
 };
 
 use jsp::{
-    body_skeleton, body_unit, canonical_path, declaration_unit, expression_unit, include_closure,
-    line_col, offset_of, resolve_include, runtime_includes, scan, synthetic_name, Region,
-    RegionKind,
+    body_skeleton, canonical_path, include_closure, line_col, offset_of, resolve_include,
+    runtime_includes, scan, synthetic_name, Region, RegionKind,
 };
 
 fn main() -> ExitCode {
@@ -59,6 +58,8 @@ fn main() -> ExitCode {
         }
     }
 }
+
+struct Worst<'a>(usize, &'a Path, Vec<(u32, u32, String)>);
 
 #[derive(Default)]
 struct Report {
@@ -152,63 +153,33 @@ fn analyze(text: &str, path: &Path, name: &str, dump: Option<&Path>) -> anyhow::
     report.missing = closure.missing.len();
     report.mapping_mismatches = check_mapping(text, &regions);
 
-    let skeleton = body_skeleton(text, &regions);
-    let unit = body_unit(name, &closure.imports, &skeleton);
-    // 合成源里的行 → 原文件的行
-    let line_delta = unit.line_offset;
+    let unit = jsp::page_unit(path, text);
     let parse = syntax::ast::CompilationUnit::parse(&unit.source);
     for error in parse.errors() {
         let (line, col) = line_col(&unit.source, error.range.start().into());
-        if line < line_delta as u32 {
-            report
-                .syntax_errors
-                .push((u32::MAX, col, format!("（合成前导行）{}", error.message)));
-            continue;
-        }
-        let original_line = line - line_delta as u32;
-        report
-            .syntax_errors
-            .push((original_line, col, error.message.clone()));
-    }
-
-    for region in regions
-        .iter()
-        .filter(|region| region.kind == RegionKind::Expression)
-    {
-        let unit = expression_unit(&format!("{name}_expr"), text, region);
-        let parse = syntax::ast::CompilationUnit::parse(&unit.source);
-        for error in parse.errors() {
-            let (line, col) = line_col(&unit.source, error.range.start().into());
-            report.syntax_errors.push((
-                region_line(text, region),
-                unit.first_line_col + col,
-                format!("（{}）{}", line, error.message),
-            ));
-            let _ = line;
+        match unit.to_original(line, col) {
+            Some((_, _, original_line, original_col)) => {
+                report
+                    .syntax_errors
+                    .push((original_line, original_col, error.message.clone()))
+            }
+            None => report.syntax_errors.push((
+                u32::MAX,
+                col,
+                format!("（合成前导行）{}", error.message),
+            )),
         }
     }
 
     if let Some(dir) = dump {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join(format!("{name}.body.java")), &unit.source)?;
-        for (index, region) in regions.iter().enumerate() {
-            if region.kind == RegionKind::Expression {
-                let unit = expression_unit(&format!("{name}_{index}"), text, region);
-                std::fs::write(dir.join(format!("{name}.expr{index}.java")), &unit.source)?;
-            }
-            if region.kind == RegionKind::Declaration {
-                if let Some(unit) = declaration_unit(&format!("{name}_{index}"), text, region) {
-                    std::fs::write(dir.join(format!("{name}.decl{index}.java")), &unit.source)?;
-                }
-            }
-        }
-        std::fs::write(dir.join(format!("{name}.skeleton.txt")), &skeleton)?;
+        std::fs::write(
+            dir.join(format!("{name}.skeleton.txt")),
+            body_skeleton(text, &regions),
+        )?;
     }
     Ok(report)
-}
-
-fn region_line(text: &str, region: &Region) -> u32 {
-    line_col(text, region.inner.start).0
 }
 
 /// 每个 Java 区域在合成源里的 (行, 列) 必须能读到同样的文本。
@@ -245,7 +216,7 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
 
     let mut total = Report::default();
     let mut pages_with_errors = 0;
-    let mut worst: Vec<(usize, &Path, Vec<(u32, u32, String)>)> = Vec::new();
+    let mut worst: Vec<Worst> = Vec::new();
 
     for file in &files {
         let text = &texts[&canonical_path(file)];
@@ -269,7 +240,11 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
             .extend(report.syntax_errors.iter().cloned());
         if !report.syntax_errors.is_empty() {
             pages_with_errors += 1;
-            worst.push((report.syntax_errors.len(), file, report.syntax_errors));
+            worst.push(Worst(
+                report.syntax_errors.len(),
+                file,
+                report.syntax_errors,
+            ));
         }
     }
 
@@ -296,9 +271,7 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
         top_level_pages += 1;
         let closure = include_closure(page, &texts[&canonical_path(page)]);
         for file in &closure.files {
-            let Some(text) = texts.get(file) else {
-                continue;
-            };
+            let text = &file.text;
             let regions = scan(text);
             let mut targets = runtime_includes(text, &regions);
             targets.sort();
@@ -307,7 +280,7 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
                 checked_sites += 1;
                 let resolved = resolve_include(page, &target);
                 if !resolved.is_file() {
-                    let shown = format!("{}（在 {} 里）", resolved.display(), file.display());
+                    let shown = format!("{}（在 {} 里）", resolved.display(), file.path.display());
                     if !missing_runtime.contains(&shown) {
                         missing_runtime.push(shown);
                     }
@@ -345,8 +318,8 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
     for missing in missing_runtime.iter().take(10) {
         println!("  缺失: {missing}");
     }
-    worst.sort_by(|a, b| b.0.cmp(&a.0));
-    for (count, file, errors) in worst.iter().take(10) {
+    worst.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for Worst(count, file, errors) in worst.iter().take(10) {
         println!("  {count:>3} 条  {}", file.display());
         for (line, col, message) in errors.iter().take(3) {
             println!("        {}:{}: {message}", line + 1, col + 1);
