@@ -893,6 +893,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsp"
+version = "0.3.19"
+dependencies = [
+ "anyhow",
+ "syntax",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
