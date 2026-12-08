@@ -3,6 +3,8 @@
 //! 返回 `Err(Cancelled)`（经 `?` 转成 `anyhow::Error`）表示查询被新的编辑打断，
 //! 分发器会把它变成 `ContentModified`。
 
+use std::{path::PathBuf, sync::Arc};
+
 use anyhow::Context;
 use ide::{FileId, FilePosition, NavigationTarget, RangeInfo};
 use lsp_types::{self as lsp, Url};
@@ -369,6 +371,41 @@ fn hover_response(snap: &Snapshot, doc: &Doc, result: RangeInfo<ide::HoverResult
     }
 }
 
+/// 光标在 include 路径里：跳到目标文件。
+///
+/// 返回 `Some(..)` 表示"这个位置由 include 处理"，内层的 `None` 表示目标文件不存在。
+fn jsp_include_definition(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> Option<Option<lsp::GotoDefinitionResponse>> {
+    let (page, text, offset) = jsp_page_offset(snap, params)?;
+    let target = crate::jsp_pages::include_target_file(&page, &text, offset)?;
+    let url = proto::path_to_url(&target).ok()?;
+    let range = lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0));
+    Some(Some(lsp::GotoDefinitionResponse::Array(vec![
+        lsp::Location { uri: url, range },
+    ])))
+}
+
+/// JSP 页面 + 光标偏移；不是打开的 JSP 页面时 `None`。
+fn jsp_page_offset(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> Option<(PathBuf, Arc<str>, usize)> {
+    let page = proto::url_to_path(&params.text_document.uri).ok()?;
+    if !crate::jsp_pages::is_jsp_page(&page) {
+        return None;
+    }
+    let text = {
+        let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+        let file = vfs.file_id(&page)?;
+        vfs.file_contents(file)?.clone()
+    };
+    let doc = Doc::new(text.clone(), snap.config.encoding);
+    let offset = usize::from(doc.offset(params.position));
+    Some((page, text, offset))
+}
+
 /// 跳转请求的统一入口：JSP 页面先换算位置，再走同一个查询。
 fn goto_with_jsp(
     snap: &Snapshot,
@@ -443,6 +480,10 @@ pub fn goto_definition(
     snap: Snapshot,
     params: lsp::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
+    // JSP 的 include 路径：一次跳转到被包含的文件
+    if let Some(response) = jsp_include_definition(&snap, &params.text_document_position_params) {
+        return Ok(response);
+    }
     goto_with_jsp(&snap, &params.text_document_position_params, |position| {
         snap.analysis.goto_definition(position)
     })
@@ -607,6 +648,33 @@ pub fn document_link(
     snap: Snapshot,
     params: lsp::DocumentLinkParams,
 ) -> anyhow::Result<Option<Vec<lsp::DocumentLink>>> {
+    // JSP：include 路径变成可点击的链接
+    if snap.config.user.jsp.enable {
+        if let Ok(page) = proto::url_to_path(&params.text_document.uri) {
+            if crate::jsp_pages::is_jsp_page(&page) {
+                let text = {
+                    let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+                    vfs.file_id(&page)
+                        .and_then(|file| vfs.file_contents(file).cloned())
+                };
+                if let Some(text) = text {
+                    let doc = Doc::new(text.clone(), snap.config.encoding);
+                    let links = crate::jsp_pages::include_links(&page, &text, &doc)
+                        .into_iter()
+                        .filter_map(|(range, target)| {
+                            Some(lsp::DocumentLink {
+                                range,
+                                target: Some(proto::path_to_url(&target).ok()?),
+                                tooltip: None,
+                                data: None,
+                            })
+                        })
+                        .collect();
+                    return Ok(Some(links));
+                }
+            }
+        }
+    }
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
     let links = snap.analysis.document_links(file_id)?;

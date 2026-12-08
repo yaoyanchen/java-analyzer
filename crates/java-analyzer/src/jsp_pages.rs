@@ -88,6 +88,39 @@ pub fn module_root(snap: &Snapshot, page: &Path) -> Option<PathBuf> {
         .map(|module| module.root.clone())
 }
 
+/// 光标在 include 路径上时，目标文件的路径（文件存在才算）。
+pub fn include_target_file(page: &Path, text: &str, offset: usize) -> Option<PathBuf> {
+    let regions = jsp::scan(text);
+    let target = jsp::include_target_at(text, &regions, offset)?;
+    let value = text.get(target.value.clone())?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let path = jsp::resolve_include(page, value.trim());
+    path.is_file().then_some(path)
+}
+
+/// 页面里所有能找到目标的 include（`documentLink` 用）。
+pub fn include_links(page: &Path, text: &str, doc: &Doc) -> Vec<(lsp::Range, PathBuf)> {
+    let regions = jsp::scan(text);
+    let mut out = Vec::new();
+    for target in jsp::include_targets(text, &regions) {
+        let Some(value) = text.get(target.value.clone()) else {
+            continue;
+        };
+        let path = jsp::resolve_include(page, value.trim());
+        if !path.is_file() {
+            continue;
+        }
+        let range = syntax::TextRange::new(
+            TextSize::from(target.value.start as u32),
+            TextSize::from(target.value.end as u32),
+        );
+        out.push((doc.range(range), path));
+    }
+    out
+}
+
 /// 一次请求落在 JSP 页面上时需要的全部东西。
 pub struct Mapped {
     pub page: PathBuf,

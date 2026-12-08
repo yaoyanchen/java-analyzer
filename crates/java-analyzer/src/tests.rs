@@ -1027,6 +1027,66 @@ fn jsp_auto_import_becomes_a_page_directive() {
     client.shutdown();
 }
 
+/// JSP 的 include 路径：两种写法都能跳到被包含的文件，`documentLink` 里也有链接。
+#[test]
+fn jsp_include_paths_navigate() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let page = "<%@ include file=\"/WEB-INF/jsp/include/static.jsp\" %>\n<jsp:include page=\"include/nav.jsp\"/>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/webapp/WEB-INF/jsp/include/static.jsp",
+            "<div>s</div>\n",
+        ),
+        (
+            "src/main/webapp/WEB-INF/jsp/include/nav.jsp",
+            "<div>n</div>\n",
+        ),
+        ("src/main/webapp/WEB-INF/jsp/page.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/WEB-INF/jsp/page.jsp");
+    client.open(&url, page);
+
+    let definition = |client: &mut Client, needle: &str| {
+        let response = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(page, needle, 0, 1),
+            }),
+        );
+        response[0]["uri"].clone()
+    };
+    assert_eq!(
+        definition(&mut client, "static.jsp"),
+        json!(project.url("src/main/webapp/WEB-INF/jsp/include/static.jsp"))
+    );
+    assert_eq!(
+        definition(&mut client, "nav.jsp"),
+        json!(project.url("src/main/webapp/WEB-INF/jsp/include/nav.jsp"))
+    );
+
+    let links = client.request_raw(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .expect("没有 documentLink")
+        .iter()
+        .filter_map(|link| link["target"].as_str())
+        .collect();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(targets.iter().any(|target| target.ends_with("static.jsp")));
+    assert!(targets.iter().any(|target| target.ends_with("nav.jsp")));
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]

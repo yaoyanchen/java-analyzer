@@ -772,6 +772,100 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// include 的两种写法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncludeKind {
+    /// `<%@ include file="..." %>`：文本级拼接
+    Static,
+    /// `<jsp:include page="..." />`：运行时包含
+    Runtime,
+}
+
+/// 光标的 include 目标：哪种 include、路径在原文里的字节范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludeTarget {
+    pub kind: IncludeKind,
+    pub value: Range<usize>,
+}
+
+/// 光标落在 include 路径上时返回它（两种写法都认）。
+pub fn include_target_at(text: &str, regions: &[Region], offset: usize) -> Option<IncludeTarget> {
+    if let Some(value) = include_page_value_at(text, regions, offset) {
+        return Some(IncludeTarget {
+            kind: IncludeKind::Runtime,
+            value,
+        });
+    }
+    for region in regions
+        .iter()
+        .filter(|region| region.kind == RegionKind::Directive)
+    {
+        if !region.inner.contains(&offset) {
+            continue;
+        }
+        let inner = &text[region.inner.clone()];
+        // `<%@ page ... %>` 也有 `file` 之类的属性，先确认这是 include 指令
+        if !inner.trim_start().starts_with("include") {
+            continue;
+        }
+        let Some((start, end)) = attribute_value(inner, "file") else {
+            continue;
+        };
+        let value = region.inner.start + start..region.inner.start + end;
+        if value.start <= offset && offset <= value.end {
+            return Some(IncludeTarget {
+                kind: IncludeKind::Static,
+                value,
+            });
+        }
+    }
+    None
+}
+
+/// 页面里所有 include 目标（`documentLink` 用）。
+pub fn include_targets(text: &str, regions: &[Region]) -> Vec<IncludeTarget> {
+    let mut out = Vec::new();
+    // 静态 include：指令区域里的 `file` 属性（指令区域不在模板文本里）
+    for region in regions
+        .iter()
+        .filter(|region| region.kind == RegionKind::Directive)
+    {
+        let inner = &text[region.inner.clone()];
+        if !inner.trim_start().starts_with("include") {
+            continue;
+        }
+        if let Some((start, end)) = attribute_value(inner, "file") {
+            out.push(IncludeTarget {
+                kind: IncludeKind::Static,
+                value: region.inner.start + start..region.inner.start + end,
+            });
+        }
+    }
+    // 运行时 include：模板文本里的 `<jsp:include ... page="...">`
+    for span in template_spans(text, regions) {
+        let chunk = &text[span.clone()];
+        let mut search = 0;
+        while let Some(pos) = chunk[search..].find("<jsp:include") {
+            let tag_start = span.start + search + pos;
+            let Some(tag_len) = text[tag_start..].find('>') else {
+                break;
+            };
+            let tag = &text[tag_start..tag_start + tag_len];
+            if let Some((start, end)) = attribute_value(tag, "page") {
+                out.push(IncludeTarget {
+                    kind: IncludeKind::Runtime,
+                    value: tag_start + start..tag_start + end,
+                });
+            }
+            search += pos + tag_len.max(1);
+            if search >= chunk.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// 光标落在 `<jsp:include page="...">` 的 `page` 属性值里时，返回这个值的字节范围。
 ///
 /// 只看模板文本（Java 区域里的字符串不参与），这样补全只在这种上下文里触发。
