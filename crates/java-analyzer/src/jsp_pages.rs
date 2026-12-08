@@ -40,6 +40,8 @@ pub fn is_jsp_page(path: &Path) -> bool {
 #[derive(Default)]
 pub struct JspUnits {
     pages: RwLock<FxHashMap<PathBuf, Arc<jsp::PageUnit>>>,
+    /// 合成文件 → 页面：请求来自 Java 文件时（例如查找引用）要靠它把结果换回页面
+    synthetic: RwLock<FxHashMap<PathBuf, PathBuf>>,
 }
 
 impl JspUnits {
@@ -48,12 +50,24 @@ impl JspUnits {
         pages.get(page).cloned()
     }
 
-    pub fn insert(&self, page: PathBuf, unit: Arc<jsp::PageUnit>) {
+    pub fn insert(&self, page: PathBuf, synthetic: PathBuf, unit: Arc<jsp::PageUnit>) {
+        let mut synthetic_map = self.synthetic.write().unwrap_or_else(|e| e.into_inner());
+        synthetic_map.insert(synthetic, page.clone());
+        drop(synthetic_map);
         let mut pages = self.pages.write().unwrap_or_else(|e| e.into_inner());
         pages.insert(page, unit);
     }
 
+    /// 合成文件对应的页面。
+    pub fn page_of_synthetic(&self, synthetic: &Path) -> Option<PathBuf> {
+        let map = self.synthetic.read().unwrap_or_else(|e| e.into_inner());
+        map.get(synthetic).cloned()
+    }
+
     pub fn remove(&self, page: &Path) {
+        let mut map = self.synthetic.write().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, candidate| candidate != page);
+        drop(map);
         let mut pages = self.pages.write().unwrap_or_else(|e| e.into_inner());
         pages.remove(page);
     }
@@ -93,14 +107,17 @@ pub fn mapped_position(
     snap: &Snapshot,
     params: &lsp::TextDocumentPositionParams,
 ) -> Option<Mapped> {
-    if !snap.config.user.jsp.enable {
-        return None;
-    }
     let page = proto::url_to_path(&params.text_document.uri).ok()?;
     if !is_jsp_page(&page) {
         return None;
     }
+    if !snap.config.user.jsp.enable {
+        // 客户端把 .jsp 发过来了，但没开 jsp.enable：直接说清楚，免得以为功能坏了
+        tracing::warn!("收到 JSP 请求但 jsp.enable 未开启（{}）", page.display());
+        return None;
+    }
     let unit = snap.jsp.get(&page)?;
+    tracing::debug!("JSP 请求映射 {}:{:?}", page.display(), params.position);
     let (page_file, page_doc) = {
         let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
         let page_file = vfs.file_id(&page)?;
@@ -110,7 +127,10 @@ pub fn mapped_position(
     // LSP 位置 → 页面字节偏移 → UTF-16 (行, 列)：不依赖客户端协商的编码
     let offset = usize::from(page_doc.offset(params.position));
     let (line, col) = jsp::line_col(&page_doc.text, offset);
-    let (synth_line, synth_col) = unit.to_synthetic(line, col)?;
+    let Some((synth_line, synth_col)) = unit.to_synthetic(line, col) else {
+        tracing::debug!("JSP 位置 {}:{} 不在 Java 区域里（模板文本/EL）", line, col);
+        return None;
+    };
     let synth_offset = jsp::offset_of(&unit.source, synth_line, synth_col)?;
     let module_root = module_root(snap, &page)?;
     let synthetic_path = synthetic_path(&module_root, &page);
@@ -130,24 +150,114 @@ pub fn mapped_position(
     })
 }
 
+/// 这个文件是某个页面合成出来的单元吗？
+pub fn page_of_synthetic(snap: &Snapshot, file: FileId) -> Option<PathBuf> {
+    let path = {
+        let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+        vfs.file_path(file).to_path_buf()
+    };
+    snap.jsp.page_of_synthetic(&path)
+}
+
+/// 合成单元里的一个偏移 → 页面里的偏移；落在前导行上时为 `None`。
+fn page_offset_of(
+    unit: &jsp::PageUnit,
+    page: &Path,
+    page_doc: &Doc,
+    offset: TextSize,
+) -> Option<TextSize> {
+    let (line, col) = jsp::line_col(&unit.source, usize::from(offset));
+    let (_, file, orig_line, orig_col) = unit.to_original(line, col)?;
+    if file != page {
+        return None;
+    }
+    let offset = jsp::offset_of(&page_doc.text, orig_line, orig_col)?;
+    Some(TextSize::from(offset as u32))
+}
+
+/// 一段合成单元里的范围 → 页面里的范围（换算不了的端点收敛到另一端 / 页面开头）。
+fn page_range(unit: &jsp::PageUnit, page: &Path, page_doc: &Doc, range: TextRange) -> TextRange {
+    let map = |offset: TextSize| page_offset_of(unit, page, page_doc, offset);
+    let start = map(range.start()).unwrap_or_default();
+    let end = map(range.end()).unwrap_or(start).max(start);
+    TextRange::new(start, end)
+}
+
+/// 查找引用：结果里落在合成单元上的改写成页面位置（请求来自 Java 文件时也要换）。
+pub fn remap_reference_items(
+    snap: &Snapshot,
+    items: Vec<ide::ReferenceItem>,
+) -> Vec<ide::ReferenceItem> {
+    items
+        .into_iter()
+        .map(|mut item| {
+            let Some(page) = page_of_synthetic(snap, item.file_id) else {
+                return item;
+            };
+            let Some(unit) = snap.jsp.get(&page) else {
+                return item;
+            };
+            let page_file = {
+                let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+                vfs.file_id(&page)
+            };
+            let Some(page_file) = page_file else {
+                return item;
+            };
+            let Ok(doc) = snap.doc(page_file) else {
+                return item;
+            };
+            item.file_id = page_file;
+            item.range = page_range(&unit, &page, &doc, item.range);
+            item
+        })
+        .collect()
+}
+
 impl Mapped {
     /// 合成单元里的范围 → 页面里的范围。
     ///
     /// 落在前导行（import / 隐式对象）上的位置收敛到页面开头。
     pub fn page_range(&self, range: TextRange) -> TextRange {
-        let start = self.page_offset(range.start()).unwrap_or_default();
-        let end = self.page_offset(range.end()).unwrap_or(start).max(start);
-        TextRange::new(start, end)
+        page_range(&self.unit, &self.page, &self.page_doc, range)
     }
 
-    fn page_offset(&self, offset: TextSize) -> Option<TextSize> {
-        let (line, col) = jsp::line_col(&self.unit.source, usize::from(offset));
-        let (_, file, orig_line, orig_col) = self.unit.to_original(line, col)?;
-        if file != self.page {
-            return None;
-        }
-        let offset = jsp::offset_of(&self.page_doc.text, orig_line, orig_col)?;
-        Some(TextSize::from(offset as u32))
+    /// 范围**整段**都能换算到页面时才算数。
+    ///
+    /// 合成单元的前导行（import、隐式对象、表达式外层的 `__out.print(`）在页面里没有对应
+    /// 文本：自动 import 附带的附加编辑就落在那里，不能硬塞到页面上（会把 `import` 插到
+    /// JSP 的模板行里）。
+    pub fn try_page_range(&self, range: TextRange) -> Option<TextRange> {
+        page_offset_of(&self.unit, &self.page, &self.page_doc, range.start())?;
+        page_offset_of(&self.unit, &self.page, &self.page_doc, range.end())?;
+        Some(self.page_range(range))
+    }
+
+    /// 引用结果里落在合成单元上的，改写成页面里的位置。
+    pub fn remap_references(&self, refs: Vec<ide::ReferenceItem>) -> Vec<ide::ReferenceItem> {
+        refs.into_iter()
+            .map(|mut item| {
+                if item.file_id == self.synthetic.file_id {
+                    item.file_id = self.page_file;
+                    item.range = self.page_range(item.range);
+                }
+                item
+            })
+            .collect()
+    }
+
+    /// 同一文件里的高亮：位置换回页面。
+    pub fn remap_highlights(
+        &self,
+        highlights: Vec<ide::HighlightedRange>,
+    ) -> Vec<ide::HighlightedRange> {
+        highlights
+            .into_iter()
+            .map(|mut highlight| {
+                highlight.range = self.page_range(highlight.range);
+                highlight
+            })
+            .collect()
     }
 
     /// 结果里的跳转目标落在合成单元上的，改写成页面里的位置。

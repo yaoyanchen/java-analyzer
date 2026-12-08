@@ -67,63 +67,102 @@ pub fn completion(
     snap: Snapshot,
     params: lsp::CompletionParams,
 ) -> anyhow::Result<Option<lsp::CompletionResponse>> {
-    let (position, doc) = position(&snap, &params.text_document_position)?;
+    // JSP：位置换到合成单元，结果里的替换范围再换回页面
+    let mapped = crate::jsp_pages::mapped_position(&snap, &params.text_document_position);
+    let (position, doc, indent) = match &mapped {
+        Some(mapped) => {
+            let offset = mapped
+                .page_doc
+                .offset(params.text_document_position.position);
+            let indent = line_indent(&mapped.page_doc.text, usize::from(offset)).to_owned();
+            (mapped.synthetic, mapped.page_doc.clone(), indent)
+        }
+        None => {
+            let (position, doc) = position(&snap, &params.text_document_position)?;
+            let indent = line_indent(&doc.text, usize::from(position.offset)).to_owned();
+            (position, doc, indent)
+        }
+    };
     let config = snap.config.completion();
     let list = snap.analysis.completions(position, &config)?;
-    let indent = line_indent(&doc.text, usize::from(position.offset));
-
-    let items =
-        list.items
-            .iter()
-            .enumerate()
-            .map(|(rank, item)| {
-                let additional: Vec<lsp::TextEdit> = item
-                    .additional_edits
-                    .iter()
-                    .map(|edit| proto::text_edit(&doc, edit))
-                    .collect();
-                lsp::CompletionItem {
-                    label: item.label.clone(),
-                    label_details: snap.config.label_details.then(|| {
-                        lsp::CompletionItemLabelDetails {
-                            detail: item.label_detail.clone(),
-                            description: item.detail.clone(),
-                        }
-                    }),
-                    kind: Some(proto::completion_item_kind(item.kind)),
-                    detail: item.detail.clone(),
-                    // 列表已按相关度排好，用名次保证客户端不打乱
-                    sort_text: Some(format!("{rank:05}")),
-                    filter_text: Some(item.lookup.clone()),
-                    insert_text_format: Some(if item.is_snippet {
-                        lsp::InsertTextFormat::SNIPPET
-                    } else {
-                        lsp::InsertTextFormat::PLAIN_TEXT
-                    }),
-                    text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
-                        range: doc.range(item.source_range),
-                        new_text: if item.is_snippet {
-                            snippet_text(&item.insert_text, indent)
-                        } else {
-                            item.insert_text.clone()
-                        },
-                    })),
-                    insert_text_mode: item
-                        .is_snippet
-                        .then_some(lsp::InsertTextMode::ADJUST_INDENTATION),
-                    additional_text_edits: (!additional.is_empty()).then_some(additional),
-                    tags: item
-                        .deprecated
-                        .then(|| vec![lsp::CompletionItemTag::DEPRECATED]),
-                    data: item.resolve.as_ref().map(proto::def_key_to_json),
-                    ..Default::default()
-                }
-            })
-            .collect();
+    let items = completion_items(&snap, &doc, &list, &indent, mapped.as_ref());
     Ok(Some(lsp::CompletionResponse::List(lsp::CompletionList {
         is_incomplete: list.is_incomplete,
         items,
     })))
+}
+
+fn completion_items(
+    snap: &Snapshot,
+    doc: &Doc,
+    list: &ide::CompletionList,
+    indent: &str,
+    mapped: Option<&crate::jsp_pages::Mapped>,
+) -> Vec<lsp::CompletionItem> {
+    // 合成单元里的范围要换回页面，否则客户端的替换范围会落在错误的位置
+    let map = |range: syntax::TextRange| mapped.map_or(range, |mapped| mapped.page_range(range));
+    list.items
+        .iter()
+        .enumerate()
+        .map(|(rank, item)| {
+            // 附加编辑（自动 import 插在合成单元的 import 段）映射不到页面就丢掉：
+            // 硬插到页面开头会把 `import` 写进 JSP 的模板文本里。
+            let additional: Vec<lsp::TextEdit> = item
+                .additional_edits
+                .iter()
+                .filter_map(|edit| {
+                    let range = match mapped {
+                        Some(mapped) => mapped.try_page_range(edit.range)?,
+                        None => edit.range,
+                    };
+                    Some(proto::text_edit(
+                        doc,
+                        &ide::TextEdit {
+                            range,
+                            new_text: edit.new_text.clone(),
+                        },
+                    ))
+                })
+                .collect();
+            lsp::CompletionItem {
+                label: item.label.clone(),
+                label_details: snap
+                    .config
+                    .label_details
+                    .then(|| lsp::CompletionItemLabelDetails {
+                        detail: item.label_detail.clone(),
+                        description: item.detail.clone(),
+                    }),
+                kind: Some(proto::completion_item_kind(item.kind)),
+                detail: item.detail.clone(),
+                // 列表已按相关度排好，用名次保证客户端不打乱
+                sort_text: Some(format!("{rank:05}")),
+                filter_text: Some(item.lookup.clone()),
+                insert_text_format: Some(if item.is_snippet {
+                    lsp::InsertTextFormat::SNIPPET
+                } else {
+                    lsp::InsertTextFormat::PLAIN_TEXT
+                }),
+                text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                    range: doc.range(map(item.source_range)),
+                    new_text: if item.is_snippet {
+                        snippet_text(&item.insert_text, indent)
+                    } else {
+                        item.insert_text.clone()
+                    },
+                })),
+                insert_text_mode: item
+                    .is_snippet
+                    .then_some(lsp::InsertTextMode::ADJUST_INDENTATION),
+                additional_text_edits: (!additional.is_empty()).then_some(additional),
+                tags: item
+                    .deprecated
+                    .then(|| vec![lsp::CompletionItemTag::DEPRECATED]),
+                data: item.resolve.as_ref().map(proto::def_key_to_json),
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 pub fn completion_resolve(
@@ -151,7 +190,11 @@ pub fn signature_help(
     snap: Snapshot,
     params: lsp::SignatureHelpParams,
 ) -> anyhow::Result<Option<lsp::SignatureHelp>> {
-    let (position, _) = position(&snap, &params.text_document_position_params)?;
+    let position =
+        match crate::jsp_pages::mapped_position(&snap, &params.text_document_position_params) {
+            Some(mapped) => mapped.synthetic,
+            None => position(&snap, &params.text_document_position_params)?.0,
+        };
     let Some(help) = snap.analysis.signature_help(position)? else {
         return Ok(None);
     };
@@ -349,13 +392,23 @@ pub fn references(
     snap: Snapshot,
     params: lsp::ReferenceParams,
 ) -> anyhow::Result<Option<Vec<lsp::Location>>> {
-    let (position, _) = position(&snap, &params.text_document_position)?;
+    let mapped = crate::jsp_pages::mapped_position(&snap, &params.text_document_position);
+    let position = match &mapped {
+        Some(mapped) => mapped.synthetic,
+        None => position(&snap, &params.text_document_position)?.0,
+    };
     let Some(refs) = snap
         .analysis
         .find_all_refs(position, params.context.include_declaration)?
     else {
         return Ok(None);
     };
+    // 落在合成单元里的引用换回页面位置：JSP 里的请求和从 Java 发起的请求都要换
+    let refs = match &mapped {
+        Some(mapped) => mapped.remap_references(refs),
+        None => refs,
+    };
+    let refs = crate::jsp_pages::remap_reference_items(&snap, refs);
     let mut res = Vec::with_capacity(refs.len());
     // 引用按文件排好了序：同一个文件只取一次文本和行索引
     let mut current: Option<(FileId, Url, Doc)> = None;
@@ -383,9 +436,17 @@ pub fn document_highlight(
     snap: Snapshot,
     params: lsp::DocumentHighlightParams,
 ) -> anyhow::Result<Option<Vec<lsp::DocumentHighlight>>> {
-    let (position, doc) = position(&snap, &params.text_document_position_params)?;
+    let mapped = crate::jsp_pages::mapped_position(&snap, &params.text_document_position_params);
+    let (position, doc) = match &mapped {
+        Some(mapped) => (mapped.synthetic, mapped.page_doc.clone()),
+        None => position(&snap, &params.text_document_position_params)?,
+    };
     let Some(highlights) = snap.analysis.highlight_related(position)? else {
         return Ok(None);
+    };
+    let highlights = match &mapped {
+        Some(mapped) => mapped.remap_highlights(highlights),
+        None => highlights,
     };
     Ok(Some(
         highlights

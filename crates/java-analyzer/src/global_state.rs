@@ -1050,13 +1050,22 @@ impl GlobalState {
         };
         let unit = Arc::new(jsp::page_unit(page, &text));
         let synthetic = crate::jsp_pages::synthetic_path(&module_root, page);
+        tracing::info!(
+            "JSP 合成 {} → {}（{} 条区域，{} 个 import，闭包 {} 个文件）",
+            page.display(),
+            synthetic.display(),
+            unit.regions.len(),
+            unit.imports.len(),
+            unit.files.len(),
+        );
         self.vfs_mut()
             .set_disk_contents(&synthetic, Some(unit.source.clone()));
-        self.jsp.insert(page.to_path_buf(), unit);
+        self.jsp.insert(page.to_path_buf(), synthetic, unit);
     }
 
     /// 页面关闭：删掉合成单元，合成文件也从 VFS 里撤掉（下一轮变更会把它从数据库里移除）。
     fn drop_jsp_page(&mut self, page: &Path) {
+        tracing::info!("JSP 页面关闭 {}", page.display());
         if !crate::jsp_pages::is_jsp_page(page) {
             return;
         }

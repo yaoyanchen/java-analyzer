@@ -802,6 +802,134 @@ fn jsp_scriptlet_navigates_to_java() {
     client.shutdown();
 }
 
+/// JSP 页面里的补全与查找引用：结果里的范围必须是**页面**的行列，而不是合成单元的。
+#[test]
+fn jsp_completion_and_references_use_page_coordinates() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let jsp = "<%@ page import=\"app.Greeter\" %>\n<% Greeter greeter = new Greeter(\"x\"); %>\n<p><%= greeter.greet() %></p>\n<% greeter.; %>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/app/Greeter.java", GREETER),
+        ("src/main/webapp/page.jsp", jsp),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/page.jsp");
+    client.open(&url, jsp);
+
+    // 补全：`greeter.` 之后要能列出 greet()，且替换范围在页面的第 4 行（0 基 3）
+    let completion = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(jsp, "greeter.;", 0, 8),
+    });
+    let mut items = Value::Null;
+    for () in polling() {
+        let response = client.request_raw("textDocument/completion", completion.clone());
+        let list = response.get("items").cloned().unwrap_or(Value::Null);
+        if list.as_array().is_some_and(|items| !items.is_empty()) {
+            items = list;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let items = items.as_array().expect("没有补全结果");
+    assert!(
+        items.iter().any(|item| item["label"] == "greet"),
+        "{items:?}"
+    );
+    let range = &items[0]["textEdit"]["range"];
+    assert_eq!(
+        range["start"]["line"],
+        json!(3),
+        "补全范围不在页面行上: {range}"
+    );
+
+    // 查找引用：从页面里的 `greet()` 出发，结果都要落在 .jsp 上
+    let refs = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(jsp, "greet()", 0, 1),
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    let locations = refs.as_array().expect("没有引用结果");
+    assert!(!locations.is_empty(), "{refs}");
+    for location in locations {
+        assert_eq!(
+            location["uri"],
+            json!(url),
+            "引用落到了合成单元上: {location}"
+        );
+        assert!(
+            location["range"]["start"]["line"].as_u64().unwrap() < jsp.lines().count() as u64,
+            "{location}"
+        );
+    }
+    client.shutdown();
+}
+
+/// 从 Java 侧查找引用：JSP 里的用法要落在 `.jsp` 上，而不是合成出来的文件。
+#[test]
+fn references_from_java_point_at_the_jsp_page() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let jsp = "<%@ page import=\"app.Greeter\" %>\n<% new Greeter(\"x\").greet(); %>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/app/Greeter.java", GREETER),
+        ("src/main/webapp/page.jsp", jsp),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let jsp_url = project.url("src/main/webapp/page.jsp");
+    client.open(&jsp_url, jsp);
+    let greeter_url = project.url("src/main/java/app/Greeter.java");
+    client.open(&greeter_url, GREETER);
+
+    // 先等 JSP 合成完成（页面里的 greet() 能被引用到）
+    let mut found = Value::Null;
+    for () in polling() {
+        found = client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": greeter_url },
+                "position": position_of(GREETER, "String greet()", 0, 10),
+                "context": { "includeDeclaration": false },
+            }),
+        );
+        if found
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let locations = found.as_array().expect("没有引用结果");
+    assert!(
+        locations
+            .iter()
+            .any(|location| location["uri"] == json!(jsp_url)),
+        "JSP 里的用法没有出现在引用里: {found}"
+    );
+    for location in locations {
+        assert!(
+            !location["uri"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("java-analyzer/jsp"),
+            "引用指向了合成文件: {location}"
+        );
+    }
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]
