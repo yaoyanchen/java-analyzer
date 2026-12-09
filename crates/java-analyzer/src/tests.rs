@@ -5039,3 +5039,59 @@ fn jsp_urls_prefer_the_controller_in_the_same_app() {
     );
     client.shutdown();
 }
+
+/// `<%@ page import %>` 里的类名能跳到 Java 源文件。
+#[test]
+fn jsp_page_imports_navigate_to_the_class() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let helper = "package app;\n\npublic class Helper {\n    public static String help() {\n        return \"h\";\n    }\n}\n";
+    let page = "<%@ page import=\"app.Helper\" %>\n<p><%= Helper.help() %></p>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/webapp/WEB-INF/web.xml", "<web-app/>\n"),
+        ("src/main/java/app/Helper.java", helper),
+        ("src/main/webapp/WEB-INF/jsp/page.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/WEB-INF/jsp/page.jsp");
+    client.open(&url, page);
+
+    let mut response = Value::Null;
+    for () in polling() {
+        response = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(page, "app.Helper", 0, 5),
+            }),
+        );
+        if response
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        response[0]["uri"],
+        json!(project.url("src/main/java/app/Helper.java")),
+        "{response}"
+    );
+
+    // 悬停也走同一条映射
+    let response = client.request_raw(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "app.Helper", 0, 6),
+        }),
+    );
+    let value = response["contents"]["value"].as_str().unwrap_or_default();
+    assert!(value.contains("Helper"), "{value}");
+    client.shutdown();
+}

@@ -302,6 +302,8 @@ pub struct Block {
 /// 一个页面合成出的 Java 源，以及换算回原文件需要的映射表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageUnit {
+    /// 页面自己的 `<%@ page import %>` 里每个名字的区间 → 块下标
+    pub import_blocks: Vec<(Range<usize>, usize)>,
     /// 合成源：import、声明、方法体（空白对齐骨架）、表达式语句
     pub source: String,
     /// 按合成行升序；前导行（import / 类声明 / 隐式对象）不在任何块里
@@ -344,6 +346,13 @@ impl PageUnit {
     /// 模板文本（不在任何区域里）没有合成位置，返回 `None`。
     pub fn to_synthetic(&self, line: u32, col: u32) -> Option<(u32, u32)> {
         let offset = offset_of(self.page_text.as_deref()?, line, col)?;
+        if let Some((_, block)) = self
+            .import_blocks
+            .iter()
+            .find(|(range, _)| range.contains(&offset))
+        {
+            return self.to_synthetic_in_block(*block, line, col);
+        }
         let region_index = self
             .regions
             .iter()
@@ -440,8 +449,26 @@ pub fn page_unit(page: &Path, text: &str) -> PageUnit {
     let mut blocks: Vec<Block> = Vec::new();
     let mut region_blocks: Vec<(usize, usize)> = Vec::new();
 
-    for import in &closure.imports {
-        push_line(&mut source, &mut line, &format!("import {import};"));
+    // import：每个名字一行，并记下页面自己的那些区间，让 `<%@ page import %>` 也能跳转
+    let mut import_blocks: Vec<(Range<usize>, usize)> = Vec::new();
+    for file in &closure.files {
+        let file_regions = scan(&file.text);
+        for (import, range) in page_import_ranges(&file.text, &file_regions) {
+            let (orig_line, orig_col) = line_col(&file.text, range.start);
+            let synth_col = "import ".len() as u32;
+            let block_index = blocks.len();
+            blocks.push(Block {
+                file: file.path.clone(),
+                synth_first_line: line,
+                lines: 1,
+                orig_first_line: orig_line,
+                first_line_col_delta: orig_col as i32 - synth_col as i32,
+            });
+            if file.path == canonical_page {
+                import_blocks.push((range, block_index));
+            }
+            push_line(&mut source, &mut line, &format!("import {import};"));
+        }
     }
     push_line(
         &mut source,
@@ -540,6 +567,7 @@ pub fn page_unit(page: &Path, text: &str) -> PageUnit {
 
     PageUnit {
         source,
+        import_blocks,
         blocks,
         regions,
         region_blocks,
@@ -612,6 +640,14 @@ pub fn offset_of(text: &str, line: u32, col: u32) -> Option<usize> {
 
 /// 指令里的属性：`page import="a.b.C, d.E"` → `("import", "a.b.C, d.E")`。
 fn directive_attributes(inner: &str) -> Vec<(String, String)> {
+    directive_attributes_with_ranges(inner)
+        .into_iter()
+        .map(|(name, range)| (name, inner[range].to_owned()))
+        .collect()
+}
+
+/// 指令里的属性，带值在 `inner` 里的区间。
+fn directive_attributes_with_ranges(inner: &str) -> Vec<(String, Range<usize>)> {
     let mut out = Vec::new();
     let bytes = inner.as_bytes();
     let mut i = 0;
@@ -654,7 +690,7 @@ fn directive_attributes(inner: &str) -> Vec<(String, String)> {
             i += 1;
         }
         if !name.is_empty() {
-            out.push((name.to_owned(), inner[value_start..i].to_owned()));
+            out.push((name.to_owned(), value_start..i));
         }
         i += 1;
     }
@@ -684,6 +720,30 @@ fn push_imports(out: &mut Vec<String>, directive: &str) {
             }
         }
     }
+}
+
+/// 文件里的 `<%@ page import="a.B, c.D" %>`：每个名字和它在原文里的绝对区间。
+pub fn page_import_ranges(text: &str, regions: &[Region]) -> Vec<(String, Range<usize>)> {
+    let mut out = Vec::new();
+    for region in regions.iter().filter(|r| r.kind == RegionKind::Directive) {
+        let inner = &text[region.inner.clone()];
+        for (name, value) in directive_attributes_with_ranges(inner) {
+            if name != "import" {
+                continue;
+            }
+            let mut cursor = value.start;
+            for item in inner[value.clone()].split(',') {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    let start =
+                        region.inner.start + cursor + (item.len() - item.trim_start().len());
+                    out.push((trimmed.to_owned(), start..start + trimmed.len()));
+                }
+                cursor += item.len() + 1;
+            }
+        }
+    }
+    out
 }
 
 /// 静态 include 的目标（`<%@ include file="x.jsp" %>`），按出现顺序去重。
@@ -1376,6 +1436,38 @@ mod tests {
     }
 
     #[test]
+    fn page_imports_map_to_their_import_lines() {
+        let dir = std::env::temp_dir().join(format!("ja-jsp-imports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("page.jsp");
+        let text = "<%@ page contentType=\"text/html\" import=\"app.Helper, app.Other\" %>\n<% Helper.help(); %>\n";
+        std::fs::write(&page, text).unwrap();
+        let unit = page_unit(&page, text);
+        assert!(
+            unit.source.contains("import app.Helper;") && unit.source.contains("import app.Other;"),
+            "{}",
+            unit.source
+        );
+        // 指令里每个名字都能映射到它自己的 import 行，并能反算回来
+        for name in ["app.Helper", "app.Other"] {
+            let offset = text.find(name).unwrap();
+            let (line, col) = line_col(text, offset);
+            let (synth_line, synth_col) = unit.to_synthetic(line, col).expect("映射不到 import");
+            assert!(
+                unit.source[offset_of(&unit.source, synth_line, synth_col).unwrap()..]
+                    .starts_with(name),
+                "{}",
+                unit.source
+            );
+            let (_, file, back_line, back_col) = unit.to_original(synth_line, synth_col).unwrap();
+            assert_eq!(file, canonical_path(&page));
+            assert_eq!((back_line, back_col), (line, col));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn page_unit_includes_declarations_from_included_files() {
         let dir = std::env::temp_dir().join(format!("ja-jsp-decls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1393,7 +1485,7 @@ mod tests {
         let decl = unit
             .blocks
             .iter()
-            .find(|block| block.file.ends_with("head.jsp"))
+            .find(|block| block.file.ends_with("head.jsp") && block.orig_first_line == 1)
             .expect("声明块");
         assert_eq!(decl.orig_first_line, 1);
         assert_eq!(decl.lines, 1);
