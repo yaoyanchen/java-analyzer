@@ -848,8 +848,28 @@ fn url_path_in(text: &str, value: Range<usize>, regions: &[Region]) -> Option<Ra
         parts.push(pos..value.end);
     }
     for part in parts {
+        // 截到第一个不可能出现在路径里的字符：`?query`、`#frag`，以及嵌在 JS 调用里时
+        // 尾随的 `')`、`'; return false;` 之类
         let end = text[part.clone()]
-            .find(['?', '#'])
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '?' | '#'
+                        | '\''
+                        | '"'
+                        | '('
+                        | ')'
+                        | ','
+                        | ';'
+                        | '<'
+                        | '>'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '`'
+                        | '\\'
+                ) || c.is_whitespace()
+            })
             .map_or(part.end, |index| part.start + index);
         let path = part.start..end;
         if text[path.clone()].starts_with('/') && path.len() > 1 {
