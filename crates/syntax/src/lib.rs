@@ -475,6 +475,31 @@ class A {
         );
     }
 
+    /// `<T> static T m()`：修饰符写在类型参数后面是语法错误，但方法和它的类型参数照常解析。
+    #[test]
+    fn modifiers_after_type_params_keep_the_method() {
+        let text = "class A {\n    <T> static T first(java.util.List<T> l) { return l.get(0); }\n    <T> @Deprecated T annotated() { return null; }\n    int after() { return 1; }\n}\n";
+        let parse = CompilationUnit::parse(text);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+        assert_eq!(parse.errors().len(), 1, "{:#?}", parse.errors());
+        let methods: Vec<String> = parse
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::METHOD_DECL)
+            .map(|n| {
+                let name = n.children().find(|c| c.kind() == SyntaxKind::NAME);
+                let type_params = n
+                    .children()
+                    .any(|c| c.kind() == SyntaxKind::TYPE_PARAM_LIST);
+                format!(
+                    "{}:{type_params}",
+                    name.map_or_else(String::new, |c| c.text().to_string())
+                )
+            })
+            .collect();
+        assert_eq!(methods, ["first:true", "annotated:true", "after:false"]);
+    }
+
     #[test]
     fn module_info() {
         check_ok(
@@ -671,6 +696,43 @@ class A {
             .filter_map(ast::VariableDeclarator::cast)
             .any(|d| d.name().is_some_and(|n| n.text() == "x"));
         assert!(declared, "注释里的转义换行之后应当出现 `int x = 1;` 声明");
+    }
+
+    /// JLS 3.3：AST 的名字访问器返回翻译后的语义名字，声明和引用因此同名。
+    #[test]
+    fn escaped_identifier_names_are_translated() {
+        let text = r#"
+class A {
+    int \u0061bc = 1;
+    void \u0066oo() {}
+    int run() {
+        int plain = 2;
+        \u0066oo();
+        return abc + \u0070lain;
+    }
+}
+"#;
+        let node = check_ok(text);
+        let names: Vec<String> = node
+            .descendants()
+            .filter_map(ast::Name::cast)
+            .map(|n| n.text().to_string())
+            .collect();
+        let refs: Vec<String> = node
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .map(|n| n.text().to_string())
+            .collect();
+        for expected in ["abc", "foo", "plain"] {
+            assert!(
+                names.iter().chain(&refs).any(|n| n.as_str() == expected),
+                "缺少 `{expected}`：{names:?} {refs:?}"
+            );
+        }
+        assert!(
+            !names.iter().chain(&refs).any(|n| n.contains('\\')),
+            "名字里不应残留转义：{names:?} {refs:?}"
+        );
     }
 
     /// JLS 14.14.2：增强 `for` 的头部是 `LocalVariableDeclaration`，变量是

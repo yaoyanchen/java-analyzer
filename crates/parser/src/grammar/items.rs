@@ -198,6 +198,7 @@ pub(super) fn member_rest(p: &mut Parser<'_>, m: Marker, has_modifiers: bool) {
     let has_type_params = p.at(T![<]);
     if has_type_params {
         types::type_param_list(p);
+        misplaced_modifiers(p);
     }
 
     // 构造器：`Name(`；记录的紧凑构造器：`Name {`
@@ -253,6 +254,36 @@ pub(super) fn member_rest(p: &mut Parser<'_>, m: Marker, has_modifiers: bool) {
         p.expect(T![;]);
         m.complete(p, FIELD_DECL);
     }
+}
+
+/// `<T> static T m()`：修饰符写在了类型参数后面。报错并把这些关键字包进 `ERROR`，
+/// 类型参数仍然属于这个方法，后面照常解析（否则 `T` 会被当成一个普通的类型）。
+/// 类型参数后面的注解是返回类型上的类型注解，是合法的，不在这里处理。
+fn misplaced_modifiers(p: &mut Parser<'_>) {
+    let at_modifier = |p: &Parser<'_>| {
+        matches!(
+            p.current(),
+            PUBLIC_KW
+                | PROTECTED_KW
+                | PRIVATE_KW
+                | STATIC_KW
+                | ABSTRACT_KW
+                | FINAL_KW
+                | NATIVE_KW
+                | SYNCHRONIZED_KW
+                | STRICTFP_KW
+                | DEFAULT_KW
+        )
+    };
+    if !at_modifier(p) {
+        return;
+    }
+    let m = p.start();
+    p.error("修饰符应写在类型参数之前");
+    while at_modifier(p) {
+        p.bump_any();
+    }
+    m.complete(p, ERROR);
 }
 
 fn body_or_semicolon(p: &mut Parser<'_>) {

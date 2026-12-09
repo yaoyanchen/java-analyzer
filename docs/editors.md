@@ -303,6 +303,8 @@ useful for stack frames, stack trace links and jar browsers.
 { "archive": "/home/u/.m2/.../guava-33.jar", "entry": "com/google/common/collect/ImmutableList.class" }
 // Binary class name
 { "binaryName": "java.util.ArrayList$Itr" }
+// A class file
+{ "archive": "file:///home/u/Desktop/Tool.class" }
 ```
 
 The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be found.
@@ -314,6 +316,10 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
 - Workspace classes resolve to their source files. An `archive` that names a module's
   output directory, such as `target/classes` or `build/classes/java/main`, selects that
   module's copy of any duplicate class.
+- A class file outside the workspace and the class path, given as a directory `archive`
+  with an `entry` or as the `archive` itself, gets a stub like a library class without
+  sources. Only that file is read, so `binaryName` alone does not find it, and nested
+  classes in other files are left out.
 - Nested, local and anonymous classes map to the outermost source file. The request
   accepts archive entry prefixes for multi-release jars (`META-INF/versions/N/`), jmods
   (`classes/`) and JDK images (the module name).
@@ -727,7 +733,8 @@ Uses that would fail after push-down produce warnings with locations alongside t
 Clients with a Move (F6) dialog use these requests. Both are declared in
 `capabilities.experimental`; the server is stateless and `move` recomputes against the
 current document, so it does not depend on `moveInfo` having been called. It supports
-moving a type, a static member, or a file to another package.
+moving a type, a static member, a file to another package, and an instance method to a
+field or parameter of its declaring class.
 
 Send a position on the element (its declaration or a reference) to `moveInfo`. The
 result contains only destinations the server can derive locally; it does not enumerate
@@ -735,18 +742,21 @@ the workspace.
 
 ```jsonc
 {
-  "kind": "type",                 // type | staticMember
-  "label": "app.Dog",             // Qualified name for a type; app.Dog.bark(int) for a member
-  "topLevel": true,               // The file's primary top-level type; false for secondary/nested types and members
+  "kind": "instanceMethod",       // type | staticMember | instanceMethod
+  "label": "app.Dog.m(int)",      // Qualified name for a type; app.Dog.bark(int) for a member
+  "topLevel": false,              // The file's primary top-level type; false for secondary/nested types and members
   "destinations": [
-    { "kind": "newFile", "id": "newFile", "name": "Dog" }
+    { "kind": "field", "id": "field:target", "name": "target" },
+    { "kind": "parameter", "id": "parameter:b", "name": "b" }
   ]
 }
 ```
 
 A type gets a `newFile` destination unless it is already the file's only top-level type
-with its own file name. A static member's `destinations` is always empty; `moveInfo`
-still returns a result. The client fills a class destination by searching with
+with its own file name. A static member's `destinations` is always empty; an instance
+method gets the declaring class's instance fields and its own parameters whose types are
+non-generic source classes, and an empty array when there are none; `moveInfo` still
+returns a result. The client fills a class destination by searching with
 `workspace/symbol` and sends the qualified class name. A package destination is a
 dotted package name typed by the user, which may not exist yet. `moveInfo` never returns
 `class` or `package` entries. The client uses `topLevel` to decide whether to offer
@@ -767,14 +777,20 @@ to `move`:
 
 Destination kinds are `class` (`id` is the qualified class name, `name` is empty),
 `package` (`id` is the dotted package name, empty for the default package, `name` is
-empty) and `newFile` (`id` is `newFile`, `name` is the new file name without `.java`).
-`kind` must match the element at the caret, otherwise the response is an error. A
-`newFile` name must be a valid Java identifier and must not collide with a type in the
-package or a file in the directory; when the file is renamed, the type must not be
-public or used from another package, and the declaration stays package-private. Moving
-a type into another class adds it as a nested type, and a static member as a static
-member. Moving a type to itself or a descendant, an enum or annotation, a generic
-destination, or a destination with a name conflict is refused.
+empty) and `newFile` (`id` is `newFile`, `name` is the new file name without `.java`),
+plus `field` / `parameter` for instance methods (`id` is `field:<field name>` or
+`parameter:<parameter name>`, `name` is empty). `kind` must match the element at the
+caret, otherwise the response is an error. An instance method can only choose
+`field` / `parameter`; other destination kinds return an error. A `newFile` name must be
+a valid Java identifier and must not collide with a type in the package or a file in the
+directory; when the file is renamed, the type must not be public or used from another
+package, and the declaration stays package-private. Moving a type into another class
+adds it as a nested type, and a static member as a static member. Moving a type to
+itself or a descendant, an enum or annotation, a generic destination, or a destination
+with a name conflict is refused. An instance method moves to a field or parameter of the
+target type, adding a parameter of the source type for the original receiver when
+needed; unreachable targets, overriding or recursive methods and similar cases are
+refused.
 
 The result's `edit` is an LSP `WorkspaceEdit`; `problems` uses the Extract Interface
 format. A package move reuses the file-move logic and adds a `RenameFile` operation, so
@@ -790,9 +806,52 @@ import rewrites without those checks, because the client moves the file regardle
 is best-effort and can leave a fully-qualified reference unchanged.
 
 References are rewritten in the same edit: static member qualifiers and static imports,
-and type qualifiers. Unreachable destinations, synchronized methods and other refusal
-reasons, plus uses that cannot be rewritten safely, are returned as warnings with
-locations.
+type qualifiers, and instance-method receivers and arguments (the target field or
+parameter). Unreachable destinations, synchronized methods and other refusal reasons,
+plus uses that cannot be rewritten safely, are returned as warnings with locations.
+
+### `java-analyzer/findUsages`
+
+Semantic Find Usages for clients that need more than `textDocument/references`. It is
+declared in `capabilities.experimental`; `textDocument/references` keeps its plain
+`Location` output. Send a position on a symbol, optionally a scope and the declaration
+flag:
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 4, "character": 16 },
+  "scope": "sources",              // "sources" | "all"; default "sources"
+  "includeDeclaration": false
+}
+```
+
+The result lists every usage with its location, how the target is accessed and which
+member the usage goes through:
+
+```jsonc
+{
+  "usages": [
+    {
+      "location": { "uri": "file:///w/src/app/Main.java", "range": { /* LSP Range */ } },
+      "access": "read",            // read | write | readWrite | unknown
+      "kind": "field",             // field | getter | setter | builder | method | type | unknown
+      "declaration": false
+    }
+  ],
+  "complete": true                 // false when unopened library sources may hold more
+}
+```
+
+A simple field assignment is `write`; a compound assignment and `++` / `--` are
+`readWrite`; an ordinary use is `read`; method references and declarations are
+`unknown`. Getter calls are `read`; setter, builder and wither calls are `write`. A
+field query groups the field with its Lombok accessors and builder methods, and a
+record component with its accessor, so `kind` tells them apart. `scope: "sources"`
+searches workspace sources only; `"all"` also searches dependency source files that are
+open. The result is incomplete when the symbol lives in a dependency and `scope` is
+`"all"`, because other dependency sources may not be attached. A position without a
+resolvable symbol returns `null`.
 
 ## Debugging
 
