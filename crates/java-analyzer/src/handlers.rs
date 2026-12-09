@@ -390,6 +390,10 @@ pub fn signature_help(
 // ---------------------------------------------------------------------------
 
 pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<lsp::Hover>> {
+    // 模板里的 URL 指向一个后端端点
+    if let Some(hover) = jsp_url_hover(&snap, &params.text_document_position_params)? {
+        return Ok(Some(hover));
+    }
     // JSP 页面：位置先换算到合成单元，结果里的范围再换回页面
     if let Some(mapped) =
         crate::jsp_pages::mapped_position(&snap, &params.text_document_position_params)
@@ -432,6 +436,110 @@ fn hover_response(snap: &Snapshot, doc: &Doc, result: RangeInfo<ide::HoverResult
         contents,
         range: Some(doc.range(range)),
     }
+}
+
+/// 模板里的一个 URL 字面量：页面、文档、路径本身和它在页面里的范围。
+fn jsp_url_at(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> Option<(PathBuf, Doc, String, syntax::TextRange)> {
+    let (page, text, doc, offset) =
+        jsp_page_and_offset(snap, &params.text_document.uri, params.position)?;
+    let regions = jsp::scan(&text);
+    let literal = jsp::url_literal_at(&text, &regions, offset)?;
+    let path = text.get(literal.path.clone())?.to_owned();
+    Some((page, doc, path, byte_range(&literal.path)))
+}
+
+fn byte_range(range: &std::ops::Range<usize>) -> syntax::TextRange {
+    syntax::TextRange::new(
+        syntax::TextSize::from(range.start as u32),
+        syntax::TextSize::from(range.end as u32),
+    )
+}
+
+/// 同一个路径可能在多个应用里都有映射（工作区里并排放着两个 webapp 时很常见）：
+/// 只留和页面共享最长目录前缀的那些。
+fn same_app_targets(
+    snap: &Snapshot,
+    page: &std::path::Path,
+    targets: Vec<NavigationTarget>,
+) -> Vec<NavigationTarget> {
+    if targets.len() <= 1 {
+        return targets;
+    }
+    let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+    let score = |target: &NavigationTarget| {
+        let ide::NavFile::Source(file) = target.file else {
+            return 0;
+        };
+        vfs.file_path(file)
+            .components()
+            .zip(page.components())
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let best = targets.iter().map(score).max().unwrap_or(0);
+    targets
+        .into_iter()
+        .filter(|target| score(target) == best)
+        .collect()
+}
+
+/// 光标在模板的 URL 上、而它指向一个后端端点：跳到 Controller 方法。
+fn jsp_endpoint_definition(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
+    let Some((page, doc, path, range)) = jsp_url_at(snap, params) else {
+        return Ok(None);
+    };
+    let targets = same_app_targets(snap, &page, snap.analysis.servers_for_path(&path)?);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    goto_response(
+        snap,
+        &doc,
+        Some(RangeInfo {
+            range,
+            info: targets,
+        }),
+    )
+}
+
+/// 光标在模板的 URL 上、而它指向一个后端端点：悬停显示路由和 Controller 方法。
+fn jsp_url_hover(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> anyhow::Result<Option<lsp::Hover>> {
+    let Some((page, doc, path, range)) = jsp_url_at(snap, params) else {
+        return Ok(None);
+    };
+    let targets = same_app_targets(snap, &page, snap.analysis.servers_for_path(&path)?);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let mut value = String::from("Web endpoint\n");
+    for target in &targets {
+        value.push_str("\n`");
+        value.push_str(&target.name);
+        value.push('`');
+        if let Some(container) = &target.container {
+            value.push_str(" → `");
+            value.push_str(container);
+            value.push('.');
+            value.push_str(target.detail.as_deref().unwrap_or("()"));
+            value.push('`');
+        }
+    }
+    Ok(Some(lsp::Hover {
+        contents: lsp::HoverContents::Markup(lsp::MarkupContent {
+            kind: lsp::MarkupKind::Markdown,
+            value,
+        }),
+        range: Some(doc.range(range)),
+    }))
 }
 
 /// 光标在静态资源 URL 里：跳到 webapp 下的文件。
@@ -562,6 +670,10 @@ pub fn goto_definition(
     // JSP 的 include 路径：一次跳转到被包含的文件
     if let Some(response) = jsp_include_definition(&snap, &params.text_document_position_params) {
         return Ok(response);
+    }
+    // JSP 模板里指向 Controller 的 URL
+    if let Some(response) = jsp_endpoint_definition(&snap, &params.text_document_position_params)? {
+        return Ok(Some(response));
     }
     // JSP 模板里的静态资源：`${ctx}/js/...`、`src="/css/..."`
     if let Some(response) = jsp_resource_definition(&snap, &params.text_document_position_params) {
