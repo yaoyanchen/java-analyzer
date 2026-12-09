@@ -794,6 +794,17 @@ pub fn url_literals(text: &str, regions: &[Region]) -> Vec<UrlLiteral> {
                 i += 1;
                 continue;
             }
+            // 只认"像属性值/JS 字符串开头"的引号：前面（跳过空白）是 `=`、`(`、`,`、`+`、`:`、`[`。
+            // 否则散文里的撇号（`don't`）会让整段引号配对错位，把 `/>` 之类当成 URL。
+            let open_at = span.start + i;
+            let prev = text[span.start..open_at]
+                .chars()
+                .rev()
+                .find(|c| !c.is_whitespace());
+            if !matches!(prev, Some('=' | '(' | ',' | '+' | ':' | '[')) {
+                i += 1;
+                continue;
+            }
             let value_start = span.start + i + 1;
             let Some(close) = text[value_start..span.end].find(quote as char) else {
                 break;

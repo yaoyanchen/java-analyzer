@@ -353,6 +353,7 @@ fn count_urls(root: &Path) -> anyhow::Result<()> {
     let mut total = 0usize;
     let mut resolved = 0usize;
     let mut missing: Vec<String> = Vec::new();
+    let mut kinds = std::collections::BTreeMap::new();
     for file in &files {
         let Ok(text) = std::fs::read_to_string(file) else {
             continue;
@@ -367,8 +368,26 @@ fn count_urls(root: &Path) -> anyhow::Result<()> {
             total += 1;
             if target.is_file() {
                 resolved += 1;
-            } else if missing.len() < 10 {
-                missing.push(format!("{}: {path}", file.display()));
+            } else {
+                let ext = path.rsplit('.').next().filter(|_| path.contains('.'));
+                let kind = match ext.map(str::to_ascii_lowercase).as_deref() {
+                    Some(
+                        "js" | "css" | "png" | "jpg" | "jpeg" | "gif" | "ico" | "svg" | "woff"
+                        | "woff2" | "ttf" | "eot" | "map",
+                    ) => "静态文件（确实不存在）",
+                    Some("jsp" | "jspx" | "jspf" | "tag") => "JSP 页面（没解析到？）",
+                    Some("html" | "htm" | "do" | "action") | None => {
+                        "后端端点（.html/.do/无扩展名）"
+                    }
+                    Some(_) => "其他扩展名",
+                };
+                *kinds.entry(kind).or_insert(0usize) += 1;
+                if missing.len() < 6 {
+                    missing.push(format!(
+                        "{kind} · {path}  ({})",
+                        file.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
             }
         }
     }
@@ -377,6 +396,9 @@ fn count_urls(root: &Path) -> anyhow::Result<()> {
         files.len(),
         total - resolved
     );
+    for (kind, count) in &kinds {
+        println!("  {count:>4} 处 {kind}");
+    }
     for entry in &missing {
         println!("  缺失 {entry}");
     }
