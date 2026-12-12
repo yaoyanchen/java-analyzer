@@ -1219,7 +1219,7 @@ fn visit(
     let text = &closure.files.last().expect("pushed above").text;
     for target in static_includes(text, &regions) {
         let target = resolve_include(&path, &target);
-        match std::fs::read_to_string(&target) {
+        match read_page(&target) {
             Ok(included) => visit(target, included, depth + 1, max_depth, visited, closure),
             Err(_) => closure.missing.push(target.display().to_string()),
         }
@@ -1240,6 +1240,50 @@ pub const IMPLICIT_OBJECTS: &[(&str, &str)] = &[
     ("out", "javax.servlet.jsp.JspWriter"),
     ("exception", "java.lang.Throwable"),
 ];
+
+/// 页面声明的编码标签：`<%@ page pageEncoding="GBK" %>`，或
+/// `contentType="text/html;charset=GBK"`。只看开头的一小段（指令都在文件头）。
+fn declared_encoding(bytes: &[u8]) -> Option<&str> {
+    let head = &bytes[..bytes.len().min(4096)];
+    let head = std::str::from_utf8(head).ok().or_else(|| {
+        // 编码标签本身是 ASCII：非法字节处截断后再找一次
+        let end = head.iter().position(|byte| *byte >= 0x80).unwrap_or(head.len());
+        std::str::from_utf8(&head[..end]).ok()
+    })?;
+    let value_after = |needle: &str| -> Option<&str> {
+        let start = head.find(needle)? + needle.len();
+        let rest = &head[start..];
+        // `pageEncoding="GBK"` 带引号，`charset=GBK` 不带：都从值本身开始读
+        let rest = rest.trim_start_matches([' ', '"', '\'']);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(rest.len());
+        let label = &rest[..end];
+        (!label.is_empty()).then_some(label)
+    };
+    value_after("pageEncoding=").or_else(|| value_after("charset="))
+}
+
+/// 按页面声明的编码解码。没有声明时按 UTF-8，非法字节替换而不是报错。
+///
+/// 用的是工作区里 `vfs` 已经在用的 `encoding_rs`：中文工程里 GBK 页面很常见，
+/// 按 UTF-8 硬读会把整页变成替换字符，路径和位置就全错了。
+pub fn decode_page(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    if let Some(encoding) = declared_encoding(bytes)
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+    {
+        if encoding != encoding_rs::UTF_8 {
+            return encoding.decode(bytes).0.into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 读一个页面：按它自己声明的编码解码。
+pub fn read_page(path: &Path) -> std::io::Result<String> {
+    std::fs::read(path).map(|bytes| decode_page(&bytes))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1497,5 +1541,21 @@ mod tests {
             unit.source
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_page_follows_the_declared_encoding() {
+        // GBK 页面按 UTF-8 硬读会整页变成替换字符
+        let page = "<%@ page pageEncoding=\"GBK\" %>\n<p>证书持有人</p>\n";
+        let (encoded, _, _) = encoding_rs::GBK.encode(page);
+        assert_eq!(decode_page(&encoded), page);
+        // contentType 里声明 charset 也一样
+        let page = "<%@ page contentType=\"text/html; charset=GBK\" %>\n<p>证书</p>\n";
+        let (encoded, _, _) = encoding_rs::GBK.encode(page);
+        assert_eq!(decode_page(&encoded), page);
+        // 没有声明：按 UTF-8 读；非法字节替换而不是报错
+        let plain = "<p>证书</p>\n";
+        assert_eq!(decode_page(plain.as_bytes()), plain);
+        assert_eq!(decode_page(&[0xff, 0xfe, b'a']), "\u{fffd}\u{fffd}a");
     }
 }

@@ -89,7 +89,7 @@ struct Report {
 }
 
 fn probe_file(path: &Path, dump: Option<&Path>) -> anyhow::Result<usize> {
-    let text = std::fs::read_to_string(path)?;
+    let text = jsp::read_page(path)?;
     let name = path
         .file_stem()
         .map_or_else(|| "page".to_owned(), |s| s.to_string_lossy().into_owned());
@@ -222,7 +222,7 @@ fn probe_dir(root: &Path) -> anyhow::Result<ExitCode> {
     // 键用规范化路径：`include_closure` 返回的就是规范化后的路径
     let mut texts = std::collections::HashMap::new();
     for file in &files {
-        texts.insert(canonical_path(file), std::fs::read_to_string(file)?);
+        texts.insert(canonical_path(file), jsp::read_page(file)?);
     }
 
     let mut total = Report::default();
@@ -355,7 +355,7 @@ fn count_urls(root: &Path) -> anyhow::Result<()> {
     let mut missing: Vec<String> = Vec::new();
     let mut kinds = std::collections::BTreeMap::new();
     for file in &files {
-        let Ok(text) = std::fs::read_to_string(file) else {
+        let Ok(text) = jsp::read_page(file) else {
             continue;
         };
         let regions = jsp::scan(&text);
